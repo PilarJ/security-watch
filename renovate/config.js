@@ -37,6 +37,10 @@ module.exports = {
       groupSlug: 'non-major',
       automerge: true,
       automergeType: 'pr',
+      // Supply-chain guard: a release must be 3 days old (time to get yanked) before Renovate
+      // even proposes it, so nothing fresh is merged automatically.
+      minimumReleaseAge: '3 days',
+      internalChecksFilter: 'strict',
     },
     {
       // Major versions: one PR per dependency for a developer to review and merge; never automerged.
