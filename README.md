@@ -6,10 +6,10 @@ Runs as two Docker containers on any machine (a home server, a Mac mini, a VPS).
 
 | Service | What it does |
 |---|---|
-| **renovate** | [Renovate](https://docs.renovatebot.com/) runs every hour. It opens PRs for dependency updates (minor/patch grouped into one PR, at night on weekdays, merged automatically once all status checks are green; each major as its own PR labelled `major` for review) and **immediately** opens separate PRs for security fixes. |
+| **renovate** | [Renovate](https://docs.renovatebot.com/) runs every hour. It opens PRs for dependency updates (minor/patch grouped into one PR, at night on weekdays, proposed only for releases at least 3 days old; each major as its own PR labelled `major`) and **immediately** opens separate PRs for security fixes. |
 | **watcher** | Once a day it clones each repo and scans it with [osv-scanner](https://github.com/google/osv-scanner) (vulnerable dependencies), [semgrep](https://semgrep.dev/) (vulnerable code) and [Trivy](https://trivy.dev/) (Dockerfile/Kubernetes/Terraform misconfigurations, leaked secrets and, optionally, published container images). Findings become issues labelled `security-watch`, and resolved findings are closed automatically. Depending on configuration it runs Claude Code to fix a finding and open a PR. |
 
-AI never merges anything. Only Renovate's grouped minor/patch PR merges itself, and only with green CI; every other PR goes through your review.
+AI never merges anything. Every PR goes through your review.
 
 Optional **Slack** and **Telegram** notifications tell you when something needs attention.
 

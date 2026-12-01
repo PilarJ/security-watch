@@ -30,15 +30,14 @@ module.exports = {
   schedule: ['before 7am every weekday'],
   packageRules: [
     {
-      // Minor/patch: one grouped PR per repo, merged by Renovate only after every status check on it
-      // has passed (ignoreTests stays false). Every PilarJ repo has at least the Security check.
+      // Minor/patch: one grouped PR per repo. Renovate never merges it: it goes through the same
+      // review gate as every other PR (qa-ok + security-ok, then the studio automerge).
       matchUpdateTypes: ['minor', 'patch', 'pin', 'digest'],
       groupName: 'non-major dependencies',
       groupSlug: 'non-major',
-      automerge: true,
-      automergeType: 'pr',
+      automerge: false,
       // Supply-chain guard: a release must be 3 days old (time to get yanked) before Renovate
-      // even proposes it, so nothing fresh is merged automatically.
+      // even proposes it.
       minimumReleaseAge: '3 days',
       internalChecksFilter: 'strict',
     },
