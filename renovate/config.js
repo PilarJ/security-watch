@@ -30,14 +30,22 @@ module.exports = {
   schedule: ['before 7am every weekday'],
   packageRules: [
     {
+      // Minor/patch: one grouped PR per repo. Renovate never merges it: it goes through the same
+      // review gate as every other PR (qa-ok + security-ok, then the studio automerge).
       matchUpdateTypes: ['minor', 'patch', 'pin', 'digest'],
       groupName: 'non-major dependencies',
       groupSlug: 'non-major',
+      automerge: false,
+      // Supply-chain guard: a release must be 3 days old (time to get yanked) before Renovate
+      // even proposes it.
+      minimumReleaseAge: '3 days',
+      internalChecksFilter: 'strict',
     },
     {
-      // Major versions only after approval in the "Dependency Dashboard" issue.
+      // Major versions: one PR per dependency for a developer to review and merge; never automerged.
       matchUpdateTypes: ['major'],
-      dependencyDashboardApproval: true,
+      automerge: false,
+      addLabels: ['major'],
     },
   ],
 
