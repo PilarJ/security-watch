@@ -30,14 +30,19 @@ module.exports = {
   schedule: ['before 7am every weekday'],
   packageRules: [
     {
+      // Minor/patch: one grouped PR per repo, merged by Renovate only after every status check on it
+      // has passed (ignoreTests stays false). Every PilarJ repo has at least the Security check.
       matchUpdateTypes: ['minor', 'patch', 'pin', 'digest'],
       groupName: 'non-major dependencies',
       groupSlug: 'non-major',
+      automerge: true,
+      automergeType: 'pr',
     },
     {
-      // Major versions only after approval in the "Dependency Dashboard" issue.
+      // Major versions: one PR per dependency for a developer to review and merge; never automerged.
       matchUpdateTypes: ['major'],
-      dependencyDashboardApproval: true,
+      automerge: false,
+      addLabels: ['major'],
     },
   ],
 
