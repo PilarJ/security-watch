@@ -177,9 +177,11 @@ class Notifier:
 
     @staticmethod
     def _post(url, data):
-        req = urllib.request.Request(url, data=json.dumps(data).encode(), method="POST",
-                                     headers={"Content-Type": "application/json", "User-Agent": "security-watch"})
         try:
+            require_http_url(url)
+            req = urllib.request.Request(url, data=json.dumps(data).encode(), method="POST",
+                                         headers={"Content-Type": "application/json", "User-Agent": "security-watch"})
+            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- scheme restricted to http(s) by require_http_url above
             with urllib.request.urlopen(req, timeout=30) as resp:
                 resp.read()
         except Exception as e:  # noqa: BLE001 - notifications must never break the watcher
@@ -188,6 +190,12 @@ class Notifier:
 
 
 NOTIFY = Notifier()
+
+
+def require_http_url(url):
+    """urlopen also handles file:// and ftp://; only https/http may be requested."""
+    if urllib.parse.urlparse(url).scheme not in ("https", "http"):
+        raise ValueError(f"refusing non-http(s) URL scheme: {urllib.parse.urlparse(url).scheme or '(none)'}")
 
 
 def notify_list(event, cfg, title, items, limit=10):
@@ -215,6 +223,7 @@ class GitHub:
 
     def request(self, method, path, data=None, ok404=False):
         url = path if path.startswith("http") else API + path
+        require_http_url(url)
         if self.dry_run and method != "GET":
             log(f"  [dry-run] {method} {path} {json.dumps(data, ensure_ascii=False)[:300] if data else ''}")
             return {"number": 0, "html_url": "(dry-run)"}
@@ -228,6 +237,7 @@ class GitHub:
             req.add_header("Content-Type", "application/json")
         for attempt in range(3):
             try:
+                # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- scheme restricted to http(s) by require_http_url above
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     raw = resp.read()
                     link = resp.headers.get("Link", "")
@@ -276,7 +286,8 @@ def run(cmd, cwd=None, timeout=1800, env=None, check=False):
 
 
 def fingerprint(*parts):
-    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- non-security issue fingerprint; changing it would orphan existing issues
+    return hashlib.sha1("|".join(parts).encode(), usedforsecurity=False).hexdigest()[:16]
 
 
 def clone(repo, token, dest, depth=1):
