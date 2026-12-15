@@ -475,6 +475,13 @@ def scan_trivy_fs(path, scanners, severities):
     args = ["fs", "--scanners", ",".join(scanners), "--severity", ",".join(severities)]
     for d in TRIVY_SKIP_DIRS:
         args += ["--skip-dirs", d]
+    # Trivy only auto-loads ./.trivyignore from the cwd, never the scanned clone's own
+    # exceptions (and never the YAML format unless it is passed explicitly).
+    for name in (".trivyignore.yaml", ".trivyignore"):
+        ignorefile = os.path.join(path, name)
+        if os.path.isfile(ignorefile):
+            args += ["--ignorefile", ignorefile]
+            break
     data = _trivy(args + [path])
     if data is None:
         return False, []
