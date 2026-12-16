@@ -74,7 +74,7 @@ def http_fetch(method, url, headers, body, timeout):
         else:
             req.add_header(key, value)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosemgrep: scheme checked above
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # nosemgrep
             raw = resp.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:
                 raise OSError("response too large")
@@ -354,7 +354,7 @@ def _requirements(text):
     out = []
     for line in text.splitlines():
         if "://" in line.split(" #")[0] and not line.lstrip().startswith(("#", "-")):
-            out.append(("PyPI", line.strip()[:80], None))
+            out.append(("PyPI", url_name(line), None))
             continue
         line = line.split("#")[0].split(";")[0].split(" --")[0].strip().rstrip("\\").strip()
         m = re.match(r"([A-Za-z0-9][\w.-]*)\s*(\[[^\]]*\])?\s*(.*)$", line)
@@ -379,12 +379,14 @@ def _gomod(text):
                 mods[parts[0]] = parts[1]
             elif verb == "replace" and "=>" in parts:
                 i = parts.index("=>")
-                replaces[parts[0]] = parts[i + 1:]
-    for old, new in replaces.items():
-        if old in mods:
-            del mods[old]
+                replaces[parts[0]] = (parts[1] if i == 2 else None, parts[i + 1:])
+    for old, (only, new) in replaces.items():
+        if old in mods and only in (None, mods[old]):
             if len(new) == 2:
+                del mods[old]
                 mods[new[0]] = new[1]
+            else:
+                mods[old] = ""  # replaced by a local directory: unknown version
     return [("Go", n, v.removeprefix("v").removesuffix("+incompatible")) for n, v in mods.items()]
 
 
@@ -412,11 +414,33 @@ PARSERS = {
 }
 
 
+# what may be queried, cached and logged: no whitespace, comma, control characters or surrogates
+NAME = re.compile(r"[A-Za-z0-9@_][\w.@/:~+-]{0,213}", re.ASCII)
+VERSION = re.compile(r"[\w.+!~:-]{1,100}", re.ASCII)
+
+
+def url_name(line):
+    """A name for a URL requirement that cannot carry its credentials, query or fragment."""
+    named = re.match(r"\s*([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*@\s", line) \
+        or re.search(r"#(?:[^\s]*&)?egg=([A-Za-z0-9][\w.-]*)", line)
+    if named:
+        return named.group(1)
+    try:
+        url = urllib.parse.urlsplit(line.split()[0])
+        return f"{url.scheme}://{url.hostname or ''}{url.path}"
+    except ValueError:
+        return "url-requirement"
+
+
 def parse_lockfile(kind, text):
     """[(ecosystem, name, version or None)]"""
     out = []
     for eco, name, version in PARSERS[kind](text):
         version = str(version).removeprefix("v") if confirmed(version) else None
+        if not (isinstance(name, str) and NAME.fullmatch(name)):
+            name, version = "invalid-name", None
+        if version and not VERSION.fullmatch(version):
+            version = None
         out.append((eco, name, version))
     return sorted(set(out), key=lambda p: (p[0], p[1], p[2] or ""))
 
@@ -500,6 +524,20 @@ class PatchWatch:
             self.run_cycle()
         except Exception as e:  # noqa: BLE001 - must never take the watcher down
             self.log(f"patch-watch: cycle failed, previous state kept: {type(e).__name__}: {str(e)[:300]}")
+            self._report_failure(type(e).__name__)
+
+    def _report_failure(self, kind):
+        if self.dry_run:
+            return
+        try:
+            state, _ = self._load()
+            if self.clock() - state["alerted_at"] >= 86400 and self._enqueue(
+                    state, "errors", [[f"patch check failed ({kind}), nothing was checked; see the watcher log", None]]):
+                state["alerted_at"] = self.clock()
+            self._save(state)
+            self._deliver(state)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"patch-watch: could not report the failure ({type(e).__name__})")
 
     def run_forever(self, stop):
         while not stop.is_set():
@@ -580,7 +618,18 @@ class PatchWatch:
         errors, targets, complete_repos = [], {}, set()
 
         for cfg in active[shift:] + active[:shift]:  # rotate so a tight budget does not starve the last repo
-            self._collect(client, state, cfg, targets, complete_repos, errors)
+            try:
+                self._collect(client, state, cfg, targets, complete_repos, errors)
+            except Exception as e:  # noqa: BLE001 - one repository must not stop the others
+                repo, reason = cfg["repo"], f"cannot check ({type(e).__name__})"
+                errors.append(f"{repo}: {reason}")
+                for t in targets.values():
+                    if t["repo"] == repo and t["status"] is None:
+                        t["complete"] = False
+                targets[f"{repo}|lockfiles"] = {"repo": repo, "key": f"{repo}|lockfiles", "name": "lockfiles",
+                                                "version": "", "complete": False, "findings": [],
+                                                "status": UNAVAILABLE, "reason": reason}
+                complete_repos.discard(repo)
         self._check(client, state, targets, errors)
 
         processed = {c["repo"] for c in active}
@@ -668,7 +717,8 @@ class PatchWatch:
                 t.update(status=UNKNOWN, reason="no confirmed registry digest")
             elif source and not m:
                 t.update(status=UNAVAILABLE, reason="unsupported source (use github:owner/repo)")
-            elif bool(eco) != bool(package) or (eco and str(eco).split(":")[0].lower() not in ECOSYSTEMS):
+            elif bool(eco) != bool(package) or (eco and str(eco).split(":")[0].lower() not in ECOSYSTEMS) \
+                    or (package and not NAME.fullmatch(str(package))) or not VERSION.fullmatch(t["version"]):
                 t.update(status=UNAVAILABLE, reason="unsupported or incomplete ecosystem/package")
             elif not (package or m):
                 t.update(status=UNAVAILABLE, reason="no source to check against (set ecosystem+package or source)")
@@ -676,7 +726,9 @@ class PatchWatch:
                 if package:
                     base, _, release = str(eco).partition(":")
                     osv_eco = ECOSYSTEMS[base.lower()] + (f":{release}" if release else "")
-                    t.update(eco=osv_eco, package=norm_name(osv_eco, str(package)))
+                    # these two registries are case-insensitive and OSV stores the canonical form
+                    canonical = osv_eco in ("PyPI", "Packagist")
+                    t.update(eco=osv_eco, package=norm_name(osv_eco, str(package)) if canonical else str(package))
                 if m:
                     t["vendor"] = m.group(1)
                 continue
@@ -712,7 +764,7 @@ class PatchWatch:
                     blob, _ = client.request("GET", f"{GITHUB}/repos/{repo}/git/blobs/{sha}")
                     text = base64.b64decode(blob["content"]).decode("utf-8-sig")
                     packages = state["blobs"][key] = parse_lockfile(kind, text)
-                except (Unavailable, ValueError, KeyError, TypeError, AttributeError) as e:
+                except Exception as e:  # noqa: BLE001 - a hostile file (e.g. deep nesting) costs only itself
                     complete = False
                     reason = str(e) if isinstance(e, Unavailable) else f"cannot parse ({type(e).__name__})"
                     errors.append(f"{repo} {path}: {reason}")
@@ -751,10 +803,9 @@ class PatchWatch:
 
     def _check_osv(self, client, state, targets, failed):
         hits = {}  # id -> (modified, [targets])
-        for start in range(0, len(targets), 500):
-            chunk = targets[start:start + 500]
+        def ask(batch):
             pending = [(t, {"package": {"ecosystem": t["eco"], "name": t["package"]}, "version": t["version"]})
-                       for t in chunk]
+                       for t in batch]
             try:
                 while pending:
                     body = json.dumps({"queries": [q for _, q in pending]}).encode()
@@ -770,7 +821,14 @@ class PatchWatch:
                             more.append((t, {**q, "page_token": res["next_page_token"]}))
                     pending = more
             except Unavailable as e:
-                failed(chunk, f"OSV: {e}")
+                if e.status in (400, 422) and len(batch) > 1:  # one bad query rejects the whole batch
+                    ask(batch[:len(batch) // 2])
+                    ask(batch[len(batch) // 2:])
+                else:
+                    failed(batch, f"OSV: {e}")
+
+        for start in range(0, len(targets), 500):
+            ask(targets[start:start + 500])
         for vid, (modified, affected) in sorted(hits.items()):
             cached = state["osv"].get(vid)
             if not cached or cached["modified"] != modified:
@@ -795,30 +853,35 @@ class PatchWatch:
             eco = GHSA_ECOSYSTEMS.get(t["eco"])
             if eco:
                 by_eco.setdefault(eco, []).append(t)
+        def ask(eco, group, specs):
+            members = [t for t in group if f"{t['package']}@{t['version']}" in specs]
+            query = urllib.parse.urlencode({"ecosystem": eco, "affects": ",".join(specs), "per_page": 100})
+            try:
+                advisories = client.pages(f"{GITHUB}/advisories?{query}", _reduce_advisories)
+            except Unavailable as e:
+                if e.status in (400, 422) and len(specs) > 1:
+                    ask(eco, group, specs[:len(specs) // 2])
+                    ask(eco, group, specs[len(specs) // 2:])
+                else:
+                    failed(members, f"GHSA: {e}")
+                return
+            for t in members:
+                for adv in advisories:
+                    ranges = [v for v in adv["vulns"] if v[0] == eco
+                              and norm_name(t["eco"], v[1]) == norm_name(t["eco"], t["package"])]
+                    try:
+                        hit = [v for v in ranges if in_range(t["version"], v[2], v[3])]
+                    except ValueError as e:
+                        failed([t], f"GHSA {adv['ids'][0]}: {e}")
+                        continue
+                    if hit:
+                        fixes = [lowest_newer([v[3]], t["version"]) for v in hit]
+                        t["records"].append({"ids": adv["ids"], "fixes": [f for f in fixes if f], "url": adv["url"]})
+
         for eco, group in sorted(by_eco.items()):
             specs = sorted({f"{t['package']}@{t['version']}" for t in group})
             for start in range(0, len(specs), 100):
-                chunk = set(specs[start:start + 100])
-                members = [t for t in group if f"{t['package']}@{t['version']}" in chunk]
-                query = urllib.parse.urlencode({"ecosystem": eco, "affects": ",".join(sorted(chunk)), "per_page": 100})
-                try:
-                    advisories = client.pages(f"{GITHUB}/advisories?{query}", _reduce_advisories)
-                except Unavailable as e:
-                    failed(members, f"GHSA: {e}")
-                    continue
-                for t in members:
-                    for adv in advisories:
-                        ranges = [v for v in adv["vulns"] if v[0] == eco
-                                  and norm_name(t["eco"], v[1]) == t["package"]]
-                        try:
-                            hit = [v for v in ranges if in_range(t["version"], v[2], v[3])]
-                        except ValueError as e:
-                            failed([t], f"GHSA {adv['ids'][0]}: {e}")
-                            continue
-                        if hit:
-                            fixes = [lowest_newer([v[3]], t["version"]) for v in hit]
-                            t["records"].append({"ids": adv["ids"], "fixes": [f for f in fixes if f],
-                                                 "url": adv["url"]})
+                ask(eco, group, specs[start:start + 100])
 
     def _check_vendor(self, client, vendor, targets, failed):
         base = f"{GITHUB}/repos/{vendor}"
@@ -833,7 +896,8 @@ class PatchWatch:
             for adv in advisories:
                 vulns = adv["vulns"]
                 if t.get("package"):
-                    vulns = [v for v in vulns if norm_name(t["eco"], v[1]) == t["package"]] or vulns
+                    name = norm_name(t["eco"], t["package"])
+                    vulns = [v for v in vulns if norm_name(t["eco"], v[1]) == name] or vulns
                 try:
                     if not vulns:
                         raise ValueError("no affected versions listed")

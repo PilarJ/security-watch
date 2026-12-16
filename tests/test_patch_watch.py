@@ -412,6 +412,86 @@ class SafetyTest(Base):
         self.assertEqual([e for e in r["errors"] if "empty" in e], [])
 
 
+class HostileInputTest(Base):
+    def test_requirement_urls_never_keep_credentials(self):
+        for line in ("https://user:s3cret@x.test/pkg.tar.gz?token=s3cret#s3cret",
+                     "pkg @ git+https://s3cret@x.test/pkg.git",
+                     "git+https://s3cret@x.test/r.git#egg=pkg&s3cret=1"):
+            with self.subTest(line):
+                got = patch_watch.parse_lockfile("requirements.txt", line + "\n")
+                self.assertEqual([p[2] for p in got], [None])
+                self.assertNotIn("s3cret", got[0][1])
+
+    def test_invalid_names_and_versions_are_unknown_not_queried(self):
+        content = json.dumps({"packages": {
+            "node_modules/a": {"name": 7, "version": "1.0.0"},
+            "node_modules/b": {"name": "b\ud800", "version": "1.0.0"},
+            "node_modules/c": {"name": "c,d", "version": "1.0.0"},
+            "node_modules/e": {"version": "1.0.0 " + "x" * 500},
+            "node_modules/ok": {"version": "1.0.0"}}})
+        got = patch_watch.parse_lockfile("package-lock.json", content)
+        self.assertEqual([(n, v) for _, n, v in got if v], [("ok", "1.0.0")])
+        self.assertEqual(len([1 for _, _, v in got if v is None]), 2)   # "invalid-name" and "e"
+
+    def test_one_broken_repo_does_not_stop_the_others(self):
+        self.src.publish(fixed="1.0.1")
+        self.repos = [{"repo": "your-org/bad", "exclude_paths": 5}, {"repo": REPO}]
+        r = self.cycle()
+        got = sorted((t["repo"], t["status"]) for t in r["targets"].values())
+        self.assertIn((REPO, "fix_available"), got)
+        self.assertIn(("your-org/bad", "source_unavailable"), got)
+
+    def test_deeply_nested_lockfile_marks_only_that_file(self):
+        self.src.files["package-lock.json"] = '{"dependencies":' + "[" * 100000 + "]" * 100000 + "}"
+        r = self.cycle()
+        statuses = {t["name"]: t["status"] for t in r["targets"].values()}
+        self.assertEqual(statuses["package-lock.json"], "source_unavailable")
+        self.assertIn("no_known_vulnerability", statuses.values())
+
+    def test_failed_cycle_is_reported_once_a_day(self):
+        with mock.patch.object(patch_watch.PatchWatch, "_cycle", side_effect=RuntimeError("boom")):
+            self.watcher().run_once()
+            self.watcher().run_once()
+        self.assertEqual(len(self.src.posts), 1)
+
+    def test_rejected_batch_is_split_so_only_the_bad_query_fails(self):
+        self.src.files["composer.lock"] = composer(("acme/a", "1.0.0"), ("acme/bad", "1.0.0"), ("acme/c", "1.0.0"))
+        real = self.src.__call__
+
+        def fetch(method, url, headers, body, timeout):
+            if "acme/bad" in (body or b"").decode() + url.replace("%2F", "/") and "slack" not in url:
+                return 400, {}, b"{}"
+            return real(method, url, headers, body, timeout)
+
+        w = self.watcher()
+        w.fetch = fetch
+        statuses = {t["name"]: t["status"] for t in w.run_cycle()["targets"].values()}
+        self.assertEqual(statuses, {"acme/a": "no_known_vulnerability", "acme/c": "no_known_vulnerability",
+                                    "acme/bad": "source_unavailable"})
+
+    def test_declared_case_sensitive_package_is_queried_as_written(self):
+        self.src.files = {}
+        self.repos = [{"repo": REPO, "assets": [{"name": "x", "type": "module", "version": "1.0.0",
+                                                 "ecosystem": "nuget", "package": "Newtonsoft.Json"}]}]
+        sent, real = [], self.src.__call__
+
+        def fetch(method, url, headers, body, timeout):
+            sent.append(body or b"")
+            return real(method, url, headers, body, timeout)
+
+        w = self.watcher()
+        w.fetch = fetch
+        w.run_cycle()
+        self.assertTrue(any(b"Newtonsoft.Json" in b for b in sent))
+
+    def test_go_replace_respects_version_and_local_paths(self):
+        mod = ("require (\n a.test/x v1.0.0\n a.test/y v1.0.0\n)\n"
+               "replace a.test/x v0.9.0 => a.test/z v2.0.0\n"
+               "replace a.test/y => ../y\n")
+        self.assertEqual(patch_watch.parse_lockfile("go.mod", mod),
+                         [("Go", "a.test/x", "1.0.0"), ("Go", "a.test/y", None)])
+
+
 class AssetTest(Base):
     def setUp(self):
         super().setUp()
