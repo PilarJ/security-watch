@@ -9,6 +9,8 @@ Runs as two Docker containers on any machine (a home server, a Mac mini, a VPS).
 | **renovate** | [Renovate](https://docs.renovatebot.com/) runs every hour. It opens PRs for dependency updates (minor/patch grouped into one PR, at night on weekdays) and **immediately** opens separate PRs for security fixes. Major versions wait for approval in the *Dependency Dashboard* issue. |
 | **watcher** | Once a day it clones each repo and scans it with [osv-scanner](https://github.com/google/osv-scanner) (vulnerable dependencies), [semgrep](https://semgrep.dev/) (vulnerable code) and [Trivy](https://trivy.dev/) (Dockerfile/Kubernetes/Terraform misconfigurations, leaked secrets and, optionally, published container images). Findings become issues labelled `security-watch`, and resolved findings are closed automatically. Depending on configuration it runs Claude Code to fix a finding and open a PR. |
 
+The watcher also runs a [patch-availability check](#patch-availability-check) every 15 minutes: no AI, one notification when a fix is published.
+
 AI never merges anything. Every PR goes through your review.
 
 Optional **Slack** and **Telegram** notifications tell you when something needs attention.
@@ -66,6 +68,8 @@ cp repos.example.json repos.json
 | `trivy_severity` | `["HIGH", "CRITICAL"]` | minimum Trivy severities |
 | `trivy_ignore_unfixed` | `false` | skip image vulnerabilities without an available fix |
 | `exclude_paths` | `[]` | repo-relative directories/files to ignore, e.g. `["old-eshop"]` for a legacy snapshot kept only for reference; matched from the repo root. Open issues for findings there get closed on the next scan. Renovate is separate: add `"renovate_config": {"ignorePaths": [...]}` too |
+| `patch_watch` | `true` | [patch-availability check](#patch-availability-check), independent of `security_scan` and `renovate` |
+| `assets` | `[]` | deployed software to track, see [patch-availability check](#patch-availability-check) |
 | `max_new_issues_per_run` | `10` | protects against an issue flood on the first scan |
 | `max_ai_fixes_per_run` | `2` | caps AI cost per run |
 | `notify` | `true` | set `false` to mute notifications for this repo |
@@ -79,6 +83,51 @@ Changes to `repos.json` are picked up without a restart.
 - `ai-pr-opened`: AI opened a PR (the PR contains `Closes #…`, so merging closes the issue)
 - `ai-failed`: AI made no change; the reason is in a comment
 - Closing an issue as **Not planned** marks the finding as ignored (false positive)
+
+## Patch-availability check
+
+Every 15 minutes, around the clock, the watcher compares confirmed versions with [OSV](https://osv.dev), the [GitHub Advisory Database](https://github.com/advisories) and vendor advisories/releases, and sends one notification when a fix becomes available. It runs in its own thread (the daily scan cannot block it), calls no AI, needs no Dependabot alerts, only reads from GitHub and never contacts your deployed sites.
+
+**What is checked**
+
+- Lockfiles in each repo, read through the GitHub API: `composer.lock`, `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, `requirements*.txt`, `go.mod`, `Cargo.lock`, `Gemfile.lock`. An unchanged file is not downloaded again. `exclude_paths` applies.
+- Declared `assets`:
+
+```json
+{ "repo": "your-org/app", "assets": [
+  { "name": "shop", "type": "app", "version": "1.2.3", "source": "github:your-org/shop" },
+  { "name": "widget", "type": "module", "version": "2.0.0", "ecosystem": "composer", "package": "your-org/widget" },
+  { "name": "web", "type": "image", "version": "1.27.0", "digest": "sha256:…", "platform": "linux/arm64", "source": "github:your-org/web" }
+] }
+```
+
+`type` is `app`, `module` or `image`. Give `ecosystem` + `package` (checked against OSV and GHSA), `source` (`github:owner/repo`: the vendor's published security advisories and releases), or both. An image needs `version` and its **registry** `digest`. For an image that exists only locally, leave `digest` out: never put a local image ID there.
+
+**Result per target**
+
+| Status | Meaning |
+|---|---|
+| `no_known_vulnerability` | every source answered and lists nothing |
+| `vulnerable_no_fix` | known vulnerability, no fixed version yet |
+| `fix_available` | a fixed version exists |
+| `unknown_version` | no confirmed version or digest, unpinned or git dependency, unsupported lockfile, empty repo |
+| `source_unavailable` | a source could not be read, or no usable source is declared |
+
+The last two are never counted as clean. An outage keeps the previous findings. Aliases (GHSA/CVE/OSV) are one finding.
+
+**Notifications** use the `new_findings` and `errors` events and `"notify": false`. The first check sends a single summary. A failed delivery is retried. At most one "incomplete" warning per day.
+
+**State** is `state/patch_watch.json`, written atomically and only when something changed. A corrupt file is renamed to `patch_watch.json.corrupt-<time>` and reported.
+
+**Limits**: conditional requests (ETag), at most `PATCH_WATCH_REQUEST_BUDGET` requests per check (default 300; a large first backlog takes a few rounds), `Retry-After` and rate-limit reset are honoured across restarts. Only the newest 100 releases of a vendor `source` are read.
+
+**Try it** without writing or sending anything (does not run the daily scan or AI):
+
+```bash
+docker compose run --rm --entrypoint python3 watcher /app/patch_watch.py --dry-run
+```
+
+**Rollback**: set `PATCH_WATCH=false` in `.env` and run `make restart`. To remove it completely, revert the commit and run `make up`; `state/patch_watch.json` can be deleted.
 
 ## Notifications
 
@@ -172,6 +221,8 @@ The tool versions pinned in the watcher (semgrep, osv-scanner, Claude Code, base
 | `TRIVY_USERNAME` / `TRIVY_PASSWORD` | – | registry login for private images |
 | `SCAN_INTERVAL_HOURS` | `24` | how often to scan |
 | `LOOP_MINUTES` | `15` | how often to check for `ai-fix` labels |
+| `PATCH_WATCH` | `true` | `false` turns the [patch-availability check](#patch-availability-check) off |
+| `PATCH_WATCH_REQUEST_BUDGET` | `300` | max HTTP requests per patch check |
 | `RENOVATE_INTERVAL_SECONDS` | `3600` | pause between Renovate runs |
 | `RENOVATE_TIMEZONE` | `UTC` | timezone for the Renovate schedule |
 | `CLAUDE_TIMEOUT_SECONDS` | `1800` | max duration of one AI fix |
