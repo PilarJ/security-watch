@@ -426,7 +426,7 @@ class AssetTest(Base):
                                                           "patched_versions": patched}]}]
 
     def test_vendor_advisory_fix(self):
-        self.advisory(">= 3.0.0, < 8.1.7", "8.1.7")
+        self.advisory(">= 3.0.0, < 3.1.7", "3.1.7")
         self.assertEqual(self.statuses(self.cycle()), [("shop", "fix_available")])
 
     def test_vendor_release_mentioning_advisory_is_the_fix(self):
