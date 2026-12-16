@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import threading
 import unittest
 import urllib.parse
@@ -490,6 +491,43 @@ class HostileInputTest(Base):
                "replace a.test/y => ../y\n")
         self.assertEqual(patch_watch.parse_lockfile("go.mod", mod),
                          [("Go", "a.test/x", "1.0.0"), ("Go", "a.test/y", None)])
+
+    def test_url_requirement_never_keeps_any_part_of_the_url(self):
+        for line in ("https://x.test/token/s3cret/pkg.tar.gz", "https://user:s3/cret@x.test/pkg.tar.gz"):
+            with self.subTest(line):
+                name = patch_watch.parse_lockfile("requirements.txt", line + "\n")[0][1]
+                self.assertRegex(name, r"^url-requirement-[0-9a-f]{8}$")
+
+    def test_overlong_requirement_line_is_cheap_and_unknown(self):
+        for line in ("a" + " " * 200000 + "x", "https://x.test/#" * 20000):
+            started = time.time()
+            got = patch_watch.parse_lockfile("requirements.txt", line + "\n")
+            self.assertLess(time.time() - started, 1)
+            self.assertEqual([p[2] for p in got], [None])
+
+    def test_splitting_a_rejected_batch_is_bounded(self):
+        self.src.files["composer.lock"] = composer(*[(f"acme/p{i}", "1.0.0") for i in range(400)])
+        real, asked = self.src.__call__, []
+
+        def fetch(method, url, headers, body, timeout):
+            if "querybatch" in url or "/advisories?" in url:
+                asked.append(url)
+                return 400, {}, b"{}"
+            return real(method, url, headers, body, timeout)
+
+        w = self.watcher()
+        w.fetch = fetch
+        report = w.run_cycle()
+        self.assertLessEqual(len(asked), 2 * patch_watch.MAX_SPLITS + 8)
+        self.assertEqual(report["counts"]["source_unavailable"], 400)
+
+    def test_go_replace_keeps_every_versioned_directive_and_does_not_chain(self):
+        mod = ("require (\n a.test/x v1.0.0\n a.test/y v1.0.0\n)\n"
+               "replace a.test/x v1.0.0 => a.test/y v3.0.0\n"
+               "replace a.test/x v9.0.0 => a.test/z v2.0.0\n"
+               "replace a.test/y v1.0.0 => a.test/w v4.0.0\n")
+        self.assertEqual(patch_watch.parse_lockfile("go.mod", mod),
+                         [("Go", "a.test/w", "4.0.0"), ("Go", "a.test/y", "3.0.0")])
 
 
 class AssetTest(Base):

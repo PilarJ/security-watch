@@ -15,6 +15,7 @@ import argparse
 import base64
 import email.utils
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -30,6 +31,8 @@ INTERVAL = 900
 CYCLE_DEADLINE = 600          # stop sending requests after this many seconds in one cycle
 DEFAULT_BUDGET = 300          # requests per cycle (304 answers count too)
 MAX_BYTES = 50 * 1024 * 1024
+MAX_LINE = 2000
+MAX_SPLITS = 20               # rejected batches split per cycle, so one bad input cannot spend the budget
 FIRST_HOLD_CYCLES = 8
 GITHUB = "https://api.github.com"
 OSV = "https://api.osv.dev"
@@ -102,6 +105,13 @@ class Client:
         self.deadline = clock() + CYCLE_DEADLINE
         self.used_urls = set()
         self.deferred = False
+        self.splits = MAX_SPLITS
+
+    def may_split(self, error, items):
+        if error.status not in (400, 422) or len(items) < 2 or self.splits <= 0:
+            return False
+        self.splits -= 1
+        return True
 
     def _block(self, host, until):
         self.state["blocked"][host] = max(until, self.state["blocked"].get(host, 0))
@@ -353,6 +363,9 @@ def _pipfile(text):
 def _requirements(text):
     out = []
     for line in text.splitlines():
+        if len(line) > MAX_LINE:  # no real requirement is this long; do not run patterns over it
+            out.append(("PyPI", url_name(line), None))
+            continue
         if "://" in line.split(" #")[0] and not line.lstrip().startswith(("#", "-")):
             out.append(("PyPI", url_name(line), None))
             continue
@@ -379,15 +392,14 @@ def _gomod(text):
                 mods[parts[0]] = parts[1]
             elif verb == "replace" and "=>" in parts:
                 i = parts.index("=>")
-                replaces[parts[0]] = (parts[1] if i == 2 else None, parts[i + 1:])
-    for old, (only, new) in replaces.items():
-        if old in mods and only in (None, mods[old]):
-            if len(new) == 2:
-                del mods[old]
-                mods[new[0]] = new[1]
-            else:
-                mods[old] = ""  # replaced by a local directory: unknown version
-    return [("Go", n, v.removeprefix("v").removesuffix("+incompatible")) for n, v in mods.items()]
+                replaces[parts[0], parts[1] if i == 2 else None] = parts[i + 1:]
+    out = []
+    for name, version in mods.items():  # against the original requirements: replacements do not chain
+        new = replaces.get((name, version), replaces.get((name, None)))
+        if new is not None:  # a local directory has no released version
+            name, version = (new[0], new[1]) if len(new) == 2 else (name, "")
+        out.append((name, version))
+    return [("Go", n, v.removeprefix("v").removesuffix("+incompatible")) for n, v in out]
 
 
 def _cargo(text):
@@ -420,16 +432,17 @@ VERSION = re.compile(r"[\w.+!~:-]{1,100}", re.ASCII)
 
 
 def url_name(line):
-    """A name for a URL requirement that cannot carry its credentials, query or fragment."""
-    named = re.match(r"\s*([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*@\s", line) \
-        or re.search(r"#(?:[^\s]*&)?egg=([A-Za-z0-9][\w.-]*)", line)
-    if named:
-        return named.group(1)
-    try:
-        url = urllib.parse.urlsplit(line.split()[0])
-        return f"{url.scheme}://{url.hostname or ''}{url.path}"
-    except ValueError:
-        return "url-requirement"
+    """The declared project name of a URL requirement, else an opaque id: a URL can carry secrets anywhere."""
+    if len(line) <= MAX_LINE:
+        head, at, _ = line.partition("@")
+        named = at and head[-1:].isspace() and re.fullmatch(r"\s*([A-Za-z0-9][\w.-]*)(?:\s*\[[^\]]*\])?\s+", head)
+        if named:
+            return named.group(1)
+        for item in line.partition("#")[2].split("&"):
+            egg = re.match(r"egg=([A-Za-z0-9][\w.-]*)", item)
+            if egg:
+                return egg.group(1)
+    return "url-requirement-" + hashlib.sha256(line.encode("utf-8", "replace")).hexdigest()[:8]
 
 
 def parse_lockfile(kind, text):
@@ -821,7 +834,7 @@ class PatchWatch:
                             more.append((t, {**q, "page_token": res["next_page_token"]}))
                     pending = more
             except Unavailable as e:
-                if e.status in (400, 422) and len(batch) > 1:  # one bad query rejects the whole batch
+                if client.may_split(e, batch):  # one bad query rejects the whole batch
                     ask(batch[:len(batch) // 2])
                     ask(batch[len(batch) // 2:])
                 else:
@@ -859,7 +872,7 @@ class PatchWatch:
             try:
                 advisories = client.pages(f"{GITHUB}/advisories?{query}", _reduce_advisories)
             except Unavailable as e:
-                if e.status in (400, 422) and len(specs) > 1:
+                if client.may_split(e, specs):
                     ask(eco, group, specs[:len(specs) // 2])
                     ask(eco, group, specs[len(specs) // 2:])
                 else:
