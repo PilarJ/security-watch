@@ -1,7 +1,7 @@
 # security-watch - common commands. Run `make` to list them.
 COMPOSE ?= docker compose
 .DEFAULT_GOAL := help
-.PHONY: help setup check up down restart logs status scan scan-now test-notify renovate update self-update autoupdate autoupdate-off autostart
+.PHONY: help setup check up down restart logs status scan scan-now test-notify qa-fixtures renovate update self-update autoupdate autoupdate-off autostart
 
 help: ## List available commands
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
@@ -43,6 +43,9 @@ scan-now: check ## Scan now for real (REPO=owner/name for a single repo)
 
 test-notify: check ## Send a test Slack/Telegram notification
 	$(COMPOSE) run --rm watcher --test-notify
+
+qa-fixtures: ## Run the synthetic QA fixtures (no network, no Docker)
+	python3 -m unittest -v tests.test_qa_fixtures
 
 renovate: check ## Run Renovate once right now
 	$(COMPOSE) run --rm renovate renovate
