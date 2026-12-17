@@ -148,14 +148,14 @@ class Notifier:
             log(f"  [dry-run notify:{event}] {title} " + " | ".join(t for t, _ in items))
             return
         if self.slack:
-            self._post(self.slack, {"text": self._slack(title, items, more), "unfurl_links": False})
+            self._post(self.slack, {"text": self._slack(title, items, more), "unfurl_links": False}, "Slack")
         if self.tg_token and self.tg_chat:
             self._post(f"{self.tg_api}/bot{self.tg_token}/sendMessage", {
                 "chat_id": self.tg_chat,
                 "text": self._telegram(title, items, more),
                 "parse_mode": "HTML",
                 "disable_web_page_preview": True,
-            })
+            }, "Telegram")
 
     @staticmethod
     def _slack(title, items, more):
@@ -176,18 +176,50 @@ class Notifier:
         return "\n".join(lines)[:4000]
 
     @staticmethod
-    def _post(url, data):
-        req = urllib.request.Request(url, data=json.dumps(data).encode(), method="POST",
-                                     headers={"Content-Type": "application/json", "User-Agent": "security-watch"})
+    def _post(url, data, channel="webhook"):
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            require_http_url(url)
+            req = urllib.request.Request(url, data=json.dumps(data).encode(), method="POST",
+                                         headers={"Content-Type": "application/json", "User-Agent": "security-watch"})
+            with open_url(req, timeout=30) as resp:
                 resp.read()
         except Exception as e:  # noqa: BLE001 - notifications must never break the watcher
-            host = urllib.parse.urlparse(url).netloc
-            log(f"  notification to {host} failed: {getattr(e, 'code', '')} {str(e)[:200]}")
+            # the URL is a secret (Slack webhook, Telegram bot token) and exception texts may quote it
+            reason = e if isinstance(e, UrlRefused) else getattr(getattr(e, "reason", None), "strerror", None)
+            log(f"  {channel} notification failed: {type(e).__name__} {getattr(e, 'code', '')} {reason or ''}".rstrip())
 
 
 NOTIFY = Notifier()
+
+
+class UrlRefused(ValueError):
+    """Raised by the URL policy. The message never contains the URL."""
+
+
+def require_http_url(url):
+    """urllib also handles file:// and ftp://; only https/http may be requested."""
+    if urllib.parse.urlparse(url).scheme not in ("https", "http"):
+        raise UrlRefused("refusing non-http(s) URL")
+
+
+def origin(url):
+    parsed = urllib.parse.urlparse(url)
+    return parsed.scheme, parsed.netloc.lower()
+
+
+class SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib forwards headers, Authorization included, to whatever Location says."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if origin(newurl) != origin(req.full_url):
+            fp.close()
+            raise UrlRefused("refusing redirect to another origin")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_url(req, timeout):
+    """urlopen that stays on the origin of the request on every redirect hop."""
+    return urllib.request.build_opener(SameOriginRedirect).open(req, timeout=timeout)
 
 
 def notify_list(event, cfg, title, items, limit=10):
@@ -215,6 +247,8 @@ class GitHub:
 
     def request(self, method, path, data=None, ok404=False):
         url = path if path.startswith("http") else API + path
+        if origin(url) != origin(API):  # also for absolute URLs from the Link header
+            raise UrlRefused("refusing to send the GitHub token outside the API origin")
         if self.dry_run and method != "GET":
             log(f"  [dry-run] {method} {path} {json.dumps(data, ensure_ascii=False)[:300] if data else ''}")
             return {"number": 0, "html_url": "(dry-run)"}
@@ -228,7 +262,7 @@ class GitHub:
             req.add_header("Content-Type", "application/json")
         for attempt in range(3):
             try:
-                with urllib.request.urlopen(req, timeout=60) as resp:
+                with open_url(req, timeout=60) as resp:
                     raw = resp.read()
                     link = resp.headers.get("Link", "")
                     parsed = json.loads(raw) if raw else None
@@ -276,7 +310,8 @@ def run(cmd, cwd=None, timeout=1800, env=None, check=False):
 
 
 def fingerprint(*parts):
-    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1 -- non-security issue fingerprint; changing it would orphan existing issues
+    return hashlib.sha1("|".join(parts).encode(), usedforsecurity=False).hexdigest()[:16]
 
 
 def clone(repo, token, dest, depth=1):
