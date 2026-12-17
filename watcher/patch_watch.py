@@ -384,28 +384,43 @@ def _pipfile(text):
             for k in ("default", "develop") for n, p in (data.get(k) or {}).items()]
 
 
+def _cut_after_space(line, token):
+    """line up to the first `token` that is at index 0 or preceded by whitespace of any kind (linear, no pattern)."""
+    i = line.find(token)
+    while i > 0 and not line[i - 1].isspace():
+        i = line.find(token, i + 1)
+    return line if i < 0 else line[:i]
+
+
+def _strip_comment(line):
+    """pip's comment rule `(^|\\s+)#.*$` without a pattern: '#' at the start or after any whitespace starts a comment,
+    a '#' glued to the text (a URL fragment) does not."""
+    return _cut_after_space(line, "#").rstrip()
+
+
 def _requirement_part(line):
-    """The requirement without trailing comment, options and marker, by plain splitting (no pattern)."""
-    head = line.partition(" #")[0].partition(" --")[0]
+    """The requirement of a comment-free line without options and marker."""
+    head = _cut_after_space(line, "--")
     if "://" in head:  # a URL may contain ';' and '#'
-        return head.partition(" ;")[0]
+        return _cut_after_space(head, ";")
     return head.partition("#")[0].partition(";")[0]
 
 
 def _requirements(text):
     out = []
     for line in text.splitlines():
-        if len(line) > MAX_LINE:  # hashes, comments and markers make real lines long: cut them first (linear)
-            if line.lstrip().startswith(("#", "-")):
-                continue
+        line = _strip_comment(line)  # first: every later decision (length, URL, options) sees no comment
+        if not line or line.lstrip().startswith("-"):
+            continue
+        if len(line) > MAX_LINE:  # hashes and markers make real lines long: cut them first (linear)
             line = _requirement_part(line)
             if len(line) > MAX_LINE:  # the requirement itself is this long: hostile, never run patterns over it
                 out.append(("PyPI", url_name(line), None))
                 continue
-        if "://" in line.split(" #")[0] and not line.lstrip().startswith(("#", "-")):
+        if "://" in line:
             out.append(("PyPI", url_name(line), None))
             continue
-        line = line.split("#")[0].split(";")[0].split(" --")[0].strip().rstrip("\\").strip()
+        line = _requirement_part(line).strip().rstrip("\\").strip()
         m = re.match(r"([A-Za-z0-9][\w.-]*)\s*(\[[^\]]*\])?\s*(.*)$", line)
         if m:
             pin = re.fullmatch(r"===?\s*(\d[\w.+!-]*)", m.group(3))
