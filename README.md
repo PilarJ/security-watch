@@ -117,7 +117,7 @@ The last two are never counted as clean. An outage keeps the previous findings. 
 
 **Notifications** use the `new_findings` and `errors` events and `"notify": false`. The first check sends a single summary. A failed delivery is retried. A check that fails as a whole is reported too. At most one "incomplete" warning per day.
 
-**State** is `state/patch_watch.json`, written atomically and only when something changed. A corrupt file is renamed to `patch_watch.json.corrupt-<time>` and reported.
+**State** is `state/patch_watch.json`, written atomically and only when something changed. A corrupt file is renamed to `patch_watch.json.corrupt-<time>` and reported. The parsed-lockfile, OSV and HTTP caches inside it carry a `derived` version; after an update that changes a parser or reducer they are dropped and rebuilt, targets, notified and outbox stay.
 
 **Limits**: conditional requests (ETag), at most `PATCH_WATCH_REQUEST_BUDGET` requests per check (default 300; a large first backlog takes a few rounds), `Retry-After` and rate-limit reset are honoured across restarts. Only the newest 100 releases of a vendor `source` are read.
 

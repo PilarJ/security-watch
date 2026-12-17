@@ -32,7 +32,7 @@ CYCLE_DEADLINE = 600          # stop sending requests after this many seconds in
 DEFAULT_BUDGET = 300          # requests per cycle (304 answers count too)
 MAX_BYTES = 50 * 1024 * 1024
 MAX_LINE = 2000
-MAX_SPLITS = 20               # rejected batches split per cycle, so one bad input cannot spend the budget
+MAX_SPLITS = 20               # halvings per repository after a rejected batch (the request budget still caps a cycle)
 FIRST_HOLD_CYCLES = 8
 GITHUB = "https://api.github.com"
 OSV = "https://api.osv.dev"
@@ -105,13 +105,11 @@ class Client:
         self.deadline = clock() + CYCLE_DEADLINE
         self.used_urls = set()
         self.deferred = False
-        self.splits = MAX_SPLITS
+        self.splits = {}  # repository -> halvings left this cycle, shared by OSV and GHSA
 
-    def may_split(self, error, items):
-        if error.status not in (400, 422) or len(items) < 2 or self.splits <= 0:
-            return False
-        self.splits -= 1
-        return True
+    @staticmethod
+    def may_split(error, items):
+        return error.status in (400, 422) and len(items) >= 2
 
     def _block(self, host, until):
         self.state["blocked"][host] = max(until, self.state["blocked"].get(host, 0))
@@ -181,6 +179,32 @@ class Client:
 
 
 # ---------------------------------------------------------------- versions
+
+def _split_rejected(client, error, batch, key=None):
+    """What to ask next after a source rejected `batch` (400/422): a list of parts, or None = give up.
+
+    A batch of several repositories first falls apart into one batch per repository, so a repository whose
+    input is rejected can only fail itself. Inside one repository the batch is halved until the bad target
+    stands alone; each repository has MAX_SPLITS halvings per cycle (client.splits), whatever batches it is in."""
+    if not client.may_split(error, batch):
+        return None
+    by_repo = {}
+    for t in batch:
+        by_repo.setdefault(t["repo"], []).append(t)
+    if len(by_repo) > 1:
+        return [part for _, part in sorted(by_repo.items())]
+    repo = batch[0]["repo"]
+    if client.splits.get(repo, MAX_SPLITS) <= 0:
+        return None
+    client.splits[repo] = client.splits.get(repo, MAX_SPLITS) - 1
+    if key:  # halve by distinct query, so equal queries stay together
+        distinct = sorted({key(t) for t in batch})
+        if len(distinct) < 2:
+            return None
+        low = set(distinct[:len(distinct) // 2])
+        return [[t for t in batch if key(t) in low], [t for t in batch if key(t) not in low]]
+    return [batch[:len(batch) // 2], batch[len(batch) // 2:]]
+
 
 _PRE = {"dev": -4, "snapshot": -4, "alpha": -3, "a": -3, "beta": -2, "b": -2, "rc": -1, "pre": -1, "preview": -1}
 _POST = {"p", "pl", "patch", "post"}
@@ -360,12 +384,24 @@ def _pipfile(text):
             for k in ("default", "develop") for n, p in (data.get(k) or {}).items()]
 
 
+def _requirement_part(line):
+    """The requirement without trailing comment, options and marker, by plain splitting (no pattern)."""
+    head = line.partition(" #")[0].partition(" --")[0]
+    if "://" in head:  # a URL may contain ';' and '#'
+        return head.partition(" ;")[0]
+    return head.partition("#")[0].partition(";")[0]
+
+
 def _requirements(text):
     out = []
     for line in text.splitlines():
-        if len(line) > MAX_LINE:  # no real requirement is this long; do not run patterns over it
-            out.append(("PyPI", url_name(line), None))
-            continue
+        if len(line) > MAX_LINE:  # hashes, comments and markers make real lines long: cut them first (linear)
+            if line.lstrip().startswith(("#", "-")):
+                continue
+            line = _requirement_part(line)
+            if len(line) > MAX_LINE:  # the requirement itself is this long: hostile, never run patterns over it
+                out.append(("PyPI", url_name(line), None))
+                continue
         if "://" in line.split(" #")[0] and not line.lstrip().startswith(("#", "-")):
             out.append(("PyPI", url_name(line), None))
             continue
@@ -517,8 +553,12 @@ def collapse(records):
 
 # ---------------------------------------------------------------- state
 
+# bump when a lockfile parser or a source reducer changes what it derives: the caches below are then rebuilt
+DERIVED_VERSION = 1
+
+
 def new_state():
-    return {"version": 1, "targets": {}, "notified": {}, "outbox": {}, "cache": {}, "blobs": {}, "osv": {},
+    return {"version": 1, "derived": DERIVED_VERSION, "targets": {}, "notified": {}, "outbox": {}, "cache": {}, "blobs": {}, "osv": {},
             "blocked": {}, "cursor": 0, "alerted_at": 0, "checked": False}
 
 
@@ -590,11 +630,13 @@ class PatchWatch:
             state = json.loads(raw)
             template = new_state()
             if state["version"] != 1 or any(not isinstance(state[k], type(v)) for k, v in template.items()
-                                            if k not in ("alerted_at",)):
+                                            if k not in ("alerted_at", "derived")):
                 raise ValueError("unexpected layout")
             if not all(isinstance(t, dict) and "findings" in t for t in state["targets"].values()):
                 raise ValueError("unexpected target")
             self._saved = json.dumps(state, sort_keys=True)
+            if state.get("derived") != DERIVED_VERSION:  # written by other parsers/reducers: only the caches go
+                state.update(derived=DERIVED_VERSION, cache={}, blobs={}, osv={})
             return state, None
         except (ValueError, KeyError, TypeError):
             aside = f"{self.path}.corrupt-{int(self.clock())}"
@@ -834,11 +876,11 @@ class PatchWatch:
                             more.append((t, {**q, "page_token": res["next_page_token"]}))
                     pending = more
             except Unavailable as e:
-                if client.may_split(e, batch):  # one bad query rejects the whole batch
-                    ask(batch[:len(batch) // 2])
-                    ask(batch[len(batch) // 2:])
-                else:
+                parts = _split_rejected(client, e, batch)
+                if parts is None:
                     failed(batch, f"OSV: {e}")
+                for part in parts or ():
+                    ask(part)
 
         for start in range(0, len(targets), 500):
             ask(targets[start:start + 500])
@@ -866,17 +908,20 @@ class PatchWatch:
             eco = GHSA_ECOSYSTEMS.get(t["eco"])
             if eco:
                 by_eco.setdefault(eco, []).append(t)
-        def ask(eco, group, specs):
-            members = [t for t in group if f"{t['package']}@{t['version']}" in specs]
+        def spec(t):
+            return f"{t['package']}@{t['version']}"
+
+        def ask(eco, members):
+            specs = sorted({spec(t) for t in members})
             query = urllib.parse.urlencode({"ecosystem": eco, "affects": ",".join(specs), "per_page": 100})
             try:
                 advisories = client.pages(f"{GITHUB}/advisories?{query}", _reduce_advisories)
             except Unavailable as e:
-                if client.may_split(e, specs):
-                    ask(eco, group, specs[:len(specs) // 2])
-                    ask(eco, group, specs[len(specs) // 2:])
-                else:
+                parts = _split_rejected(client, e, members, key=spec)
+                if parts is None:
                     failed(members, f"GHSA: {e}")
+                for part in parts or ():
+                    ask(eco, part)
                 return
             for t in members:
                 for adv in advisories:
@@ -892,9 +937,10 @@ class PatchWatch:
                         t["records"].append({"ids": adv["ids"], "fixes": [f for f in fixes if f], "url": adv["url"]})
 
         for eco, group in sorted(by_eco.items()):
-            specs = sorted({f"{t['package']}@{t['version']}" for t in group})
+            specs = sorted({spec(t) for t in group})
             for start in range(0, len(specs), 100):
-                ask(eco, group, specs[start:start + 100])
+                chunk = set(specs[start:start + 100])
+                ask(eco, [t for t in group if spec(t) in chunk])
 
     def _check_vendor(self, client, vendor, targets, failed):
         base = f"{GITHUB}/repos/{vendor}"
