@@ -119,7 +119,7 @@ The last two are never counted as clean. An outage keeps the previous findings. 
 
 **State** is `state/patch_watch.json`, written atomically and only when something changed. A corrupt file is renamed to `patch_watch.json.corrupt-<time>` and reported. The parsed-lockfile, OSV and HTTP caches inside it carry a `derived` version; after an update that changes a parser or reducer they are dropped and rebuilt, targets, notified and outbox stay.
 
-**Limits**: conditional requests (ETag), at most `PATCH_WATCH_REQUEST_BUDGET` requests per check (default 300; a large first backlog takes a few rounds), `Retry-After` and rate-limit reset are honoured across restarts. Only the newest 100 releases of a vendor `source` are read.
+**Limits**: conditional requests (ETag), at most `PATCH_WATCH_REQUEST_BUDGET` requests per check (default 600; a large first backlog takes a few rounds), `Retry-After` and rate-limit reset are honoured across restarts. Only the newest 100 releases of a vendor `source` are read.
 
 **Try it** without writing or sending anything (does not run the daily scan or AI):
 
@@ -222,7 +222,7 @@ The tool versions pinned in the watcher (semgrep, osv-scanner, Claude Code, base
 | `SCAN_INTERVAL_HOURS` | `24` | how often to scan |
 | `LOOP_MINUTES` | `15` | how often to check for `ai-fix` labels |
 | `PATCH_WATCH` | `true` | `false` turns the [patch-availability check](#patch-availability-check) off |
-| `PATCH_WATCH_REQUEST_BUDGET` | `300` | max HTTP requests per patch check |
+| `PATCH_WATCH_REQUEST_BUDGET` | `600` | max HTTP requests per patch check |
 | `RENOVATE_INTERVAL_SECONDS` | `3600` | pause between Renovate runs |
 | `RENOVATE_TIMEZONE` | `UTC` | timezone for the Renovate schedule |
 | `CLAUDE_TIMEOUT_SECONDS` | `1800` | max duration of one AI fix |

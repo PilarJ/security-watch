@@ -29,7 +29,7 @@ import urllib.request
 
 INTERVAL = 900
 CYCLE_DEADLINE = 600          # stop sending requests after this many seconds in one cycle
-DEFAULT_BUDGET = 300          # requests per cycle (304 answers count too)
+DEFAULT_BUDGET = 600          # requests per cycle (304 answers count too)
 MAX_BYTES = 50 * 1024 * 1024
 MAX_LINE = 2000
 MAX_SPLITS = 20               # halvings per repository after a rejected batch (the request budget still caps a cycle)
@@ -230,6 +230,39 @@ def confirmed(version):
     return bool(re.match(r"v?\d", str(version or "")))
 
 
+# php/php-src writes closed intervals "7.4.15 - 7.4.33", joined by commas that mean OR (not AND)
+# Supported endpoint grammar, ASCII only (installed versions and advisory bounds alike): v?digits(.digits)*, then
+# either a -/+ suffix of non-empty parts or attached tags (a, b, rc, dev, post ... + number, any case, -/./_ optional)
+_TAG = r"(?:alpha|beta|preview|snapshot|patch|post|dev|pre|rc|pl|a|b|p)(?![A-Za-z])[0-9]*(?:[-_.][0-9]+)?"
+_VERSION = (r"v?[0-9]+(?:\.[0-9]+)*(?:[-+][0-9A-Za-z]+(?:[-+.][0-9A-Za-z]+)*"
+            rf"|(?ai:(?:[-_.]?{_TAG})+)(?:\+[0-9A-Za-z]+(?:[-+.][0-9A-Za-z]+)*)?)?")
+_INTERVAL = re.compile(rf"\s*({_VERSION})\s+-\s+({_VERSION})\s*")
+_TERM = re.compile(rf"\s*(>=|<=|>|<|=)?\s*({_VERSION})\s*")
+
+
+def _consistent(terms):
+    """False when no version satisfies all terms. One pass: strongest lower and upper bound, equalities."""
+    lower = upper = None  # (bound, inclusive)
+    equal = set()
+    for op, x in terms:
+        if op == "=":
+            equal.add(x)
+        elif op in (">", ">=") and (lower is None or x > lower[0] or (x == lower[0] and op == ">")):
+            lower = (x, op == ">=")
+        elif op in ("<", "<=") and (upper is None or x < upper[0] or (x == upper[0] and op == "<")):
+            upper = (x, op == "<=")
+    if len(equal) > 1:
+        return False
+    if lower and upper and (lower[0] > upper[0] or (lower[0] == upper[0] and not (lower[1] and upper[1]))):
+        return False
+    for x in equal:
+        if lower and not (x > lower[0] or (x == lower[0] and lower[1])):
+            return False
+        if upper and not (x < upper[0] or (x == upper[0] and upper[1])):
+            return False
+    return True
+
+
 def in_range(version, spec, patched=None):
     """GitHub range syntax: ">= 1.0, < 1.2" (alternatives split by "||"). Raises ValueError if unreadable.
 
@@ -248,13 +281,25 @@ def in_range(version, spec, patched=None):
 
     hit = False
     for alternative in str(spec or "").split("||"):
+        # "A - B" intervals are joined by commas only; an "and" next to one is unreadable
+        intervals = [_INTERVAL.fullmatch(part) for part in alternative.split(",")]
+        if any(intervals):
+            if not all(intervals):
+                raise unreadable  # intervals mixed with operators or "and": AND or OR is unknown
+            if any(vkey(m.group(1)) > vkey(m.group(2)) for m in intervals):
+                raise unreadable  # reversed bounds can never match
+            hit |= any(vkey(m.group(1)) <= v <= vkey(m.group(2)) for m in intervals)
+            continue
         terms = []
         for part in re.split(r",|\band\b", alternative):
-            m = re.fullmatch(r"\s*(>=|<=|>|<|=)?\s*(v?\d[\w.+-]*)\s*", part)
+            m = _TERM.fullmatch(part)
             if not m:
                 raise unreadable
             terms.append((m.group(1) or "=", vkey(m.group(2))))
-        if len(terms) > 1 and all(op in ("<", "<=") for op, _ in terms):
+        upper_only = len(terms) > 1 and all(op in ("<", "<=") for op, _ in terms)
+        if not upper_only and not _consistent(terms):
+            raise unreadable  # contradictory bounds (">= 3, < 2") can never match
+        if upper_only:
             major = [bound[0] for _, bound in terms]
             if len(set(major)) != len(major):
                 raise unreadable
