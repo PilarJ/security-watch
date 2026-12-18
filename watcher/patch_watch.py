@@ -231,8 +231,11 @@ def confirmed(version):
 
 
 # php/php-src writes closed intervals "7.4.15 - 7.4.33", joined by commas that mean OR (not AND)
-# Supported endpoint grammar, ASCII only: v?digits(.digits)*, then an optional -/+ suffix of non-empty parts
-_VERSION = r"v?[0-9]+(?:\.[0-9]+)*(?:[-+][0-9A-Za-z]+(?:[-+.][0-9A-Za-z]+)*)?"
+# Supported endpoint grammar, ASCII only (installed versions and advisory bounds alike): v?digits(.digits)*, then
+# either a -/+ suffix of non-empty parts or attached tags (a, b, rc, dev, post ... + number, any case, -/./_ optional)
+_TAG = r"(?:alpha|beta|preview|snapshot|patch|post|dev|pre|rc|pl|a|b|p)(?![A-Za-z])[0-9]*(?:[-_.][0-9]+)?"
+_VERSION = (r"v?[0-9]+(?:\.[0-9]+)*(?:[-+][0-9A-Za-z]+(?:[-+.][0-9A-Za-z]+)*"
+            rf"|(?i:(?:[-_.]?{_TAG})+)(?:\+[0-9A-Za-z]+(?:[-+.][0-9A-Za-z]+)*)?)?")
 _INTERVAL = re.compile(rf"\s*({_VERSION})\s+-\s+({_VERSION})\s*")
 _TERM = re.compile(rf"\s*(>=|<=|>|<|=)?\s*({_VERSION})\s*")
 
