@@ -230,6 +230,10 @@ def confirmed(version):
     return bool(re.match(r"v?\d", str(version or "")))
 
 
+# php/php-src writes closed intervals "7.4.15 - 7.4.33", joined by commas that mean OR (not AND)
+_INTERVAL = re.compile(r"\s*(v?\d[\w.+-]*)\s+-\s+(v?\d[\w.+-]*)\s*")
+
+
 def in_range(version, spec, patched=None):
     """GitHub range syntax: ">= 1.0, < 1.2" (alternatives split by "||"). Raises ValueError if unreadable.
 
@@ -248,8 +252,15 @@ def in_range(version, spec, patched=None):
 
     hit = False
     for alternative in str(spec or "").split("||"):
+        parts = re.split(r",|\band\b", alternative)
+        intervals = [_INTERVAL.fullmatch(part) for part in parts]
+        if any(intervals):
+            if not all(intervals):
+                raise unreadable  # intervals mixed with operators: AND or OR is unknown
+            hit |= any(vkey(m.group(1)) <= v <= vkey(m.group(2)) for m in intervals)
+            continue
         terms = []
-        for part in re.split(r",|\band\b", alternative):
+        for part in parts:
             m = re.fullmatch(r"\s*(>=|<=|>|<|=)?\s*(v?\d[\w.+-]*)\s*", part)
             if not m:
                 raise unreadable

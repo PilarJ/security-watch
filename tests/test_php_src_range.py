@@ -1,0 +1,122 @@
+"""php/php-src CVE-2024-5458 writes its range as "A - B" intervals joined by commas (meaning OR).
+
+The fixture is the real published advisory (only the fields the watcher reads).
+Genuinely unreadable ranges must stay errors: the cycle stays incomplete and alerts.
+
+Run: python3 -m unittest -v tests.test_php_src_range
+"""
+import json
+import os
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "watcher"))
+sys.path.insert(0, HERE)
+
+import patch_watch  # noqa: E402
+from test_patch_watch import Base  # noqa: E402
+
+with open(os.path.join(HERE, "fixtures", "php_src_cve_2024_5458.json")) as f:
+    ADVISORY = json.load(f)
+SPEC = ADVISORY["vulnerabilities"][0]["vulnerable_version_range"]
+PATCHED = ADVISORY["vulnerabilities"][0]["patched_versions"]
+in_range = patch_watch.in_range
+
+# (version, affected): one below, at, one above each bound of the fixture; 8.5.x is newer than every range
+FIXTURE_BOUNDS = [
+    ("7.3.26", False), ("7.3.27", True), ("7.3.33", True), ("7.3.34", False),
+    ("7.4.14", False), ("7.4.15", True), ("7.4.33", True), ("7.4.34", False),
+    ("8.0.1", False), ("8.0.2", True), ("8.0.30", True), ("8.0.31", False),
+    ("8.1.0", True), ("8.1.28", True), ("8.1.29", False),
+    ("8.2.0", True), ("8.2.19", True), ("8.2.20", False),
+    ("8.3.0", True), ("8.3.7", True), ("8.3.8", False),
+    ("8.5.13", False), ("8.5.14", False),  # above the highest range (8.3.7): not affected
+]
+
+# generic interval / operator boundaries: (spec, [(version, affected), ...])
+OPERATORS = [
+    ("1.0 - 2.0", [("0.9", False), ("1.0", True), ("2.0", True), ("2.0.1", False)]),
+    ("  1.0   -   2.0  ", [("1.0", True), ("2.0", True), ("2.1", False)]),
+    ("1.0 - 2.0,3.0 - 4.0", [("2.5", False), ("3.0", True), ("4.0", True), ("4.1", False)]),
+    ("1.0 - 2.0 || 3.0 - 4.0", [("1.5", True), ("2.5", False), ("3.5", True)]),
+    (">= 1.0, < 2.0", [("0.9", False), ("1.0", True), ("1.9", True), ("2.0", False)]),
+    ("> 1.0, <= 2.0", [("1.0", False), ("1.1", True), ("2.0", True), ("2.1", False)]),
+    ("= 1.5", [("1.4", False), ("1.5", True), ("1.6", False)]),
+    ("< 2.0", [("1.9", True), ("2.0", False)]),
+    ("<= 2.0", [("2.0", True), ("2.1", False)]),
+    ("> 2.0", [("2.0", False), ("2.1", True)]),
+    (">= 2.0", [("1.9", False), ("2.0", True), ("99", True)]),  # open-ended, nothing patched
+]
+
+# must stay errors
+UNREADABLE = ["", "   ", "all versions before the patch", "1.0 -", "- 2.0", "1.0 - ", "1.0 - 2.0 - 3.0",
+              "1.0 - abc", ">= 1.0 - 2.0", "1.0 - 2.0, >= 3.0", "1.0 - 2.0 and < 3.0", ">= 1.0,", "1.0 -- 2.0"]
+
+
+class PhpSrcRangeTest(unittest.TestCase):
+    def test_fixture_range_bounds_and_php_85(self):
+        for version, affected in FIXTURE_BOUNDS:
+            with self.subTest(version=version):
+                self.assertEqual(in_range(version, SPEC, PATCHED), affected)
+
+    def test_operators_and_intervals(self):
+        for spec, cases in OPERATORS:
+            for version, affected in cases:
+                with self.subTest(spec=spec, version=version):
+                    self.assertEqual(in_range(version, spec), affected)
+
+    def test_unreadable_ranges_still_raise(self):
+        for spec in UNREADABLE:
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                in_range("1.5", spec)
+
+    def test_none_range_still_raises(self):
+        with self.assertRaises(ValueError):
+            in_range("1.5", None)
+
+
+class PhpSrcCycleTest(Base):
+    """Whole cycle against a fake GitHub: the real advisory is read; broken ones keep the alert."""
+
+    def setUp(self):
+        super().setUp()
+        self.src.files = {}
+        self.repos = [{"repo": "acme/shop", "assets": [
+            {"name": "php", "type": "app", "version": "8.1.20", "source": "github:vendor/shop"}]}]
+
+    def publish(self, *vulns, ghsa="GHSA-aaaa-bbbb-cccc", cve="CVE-2099-0001"):
+        self.src.repo_advisories = [{"ghsa_id": ghsa, "cve_id": cve, "html_url": "https://github.com/x",
+                                     "vulnerabilities": list(vulns)}]
+
+    @staticmethod
+    def vuln(rng, patched=""):
+        return {"package": {"ecosystem": "", "name": ""}, "vulnerable_version_range": rng,
+                "patched_versions": patched}
+
+    def test_real_advisory_is_read_and_cycle_is_complete(self):
+        self.src.repo_advisories = [ADVISORY]
+        report = self.cycle()
+        self.assertEqual(self.statuses(report), [("php", "fix_available")])  # 8.1.20 is inside 8.1.0 - 8.1.28
+        self.assertFalse(any("unreadable" in line for line in self.logs), self.logs)
+
+    def test_real_advisory_for_php_85_is_clean_and_complete(self):
+        self.repos[0]["assets"][0]["version"] = "8.5.13"
+        self.src.repo_advisories = [ADVISORY]
+        self.assertEqual(self.statuses(self.cycle()), [("php", "no_known_vulnerability")])
+
+    def test_other_malformed_range_stays_incomplete_and_alerts(self):
+        self.publish(self.vuln("1.0 - banana"))
+        report = self.cycle()
+        self.assertEqual(self.statuses(report), [("php", "source_unavailable")])
+        self.assertTrue(any("unreadable version range" in line for line in self.logs), self.logs)
+        self.assertTrue(self.src.posts, "the incomplete cycle must still alert")
+
+    def test_one_readable_and_one_unreadable_range_is_incomplete(self):
+        self.publish(self.vuln("8.1.0 - 8.1.28"), self.vuln("garbage"))
+        self.assertEqual(self.statuses(self.cycle()), [("php", "source_unavailable")])
+        self.assertTrue(self.src.posts)
+
+
+if __name__ == "__main__":
+    unittest.main()
