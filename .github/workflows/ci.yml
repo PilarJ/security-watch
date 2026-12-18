@@ -18,6 +18,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -m unittest discover -s tests
+      - name: QA fixtures (scheduling, state, notifications)
+        run: python3 -m unittest -v tests.test_qa_fixtures
 
   semgrep:
     name: Semgrep

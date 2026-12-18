@@ -22,7 +22,7 @@ RUN npm install -g @anthropic-ai/claude-code@2.1.308 && npm cache clean --force
 COPY --from=osv /osv-scanner /usr/local/bin/osv-scanner
 COPY --from=composer /usr/bin/composer /usr/local/bin/composer
 COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
-COPY watch.py /app/watch.py
+COPY watch.py patch_watch.py /app/
 
 USER node
 WORKDIR /home/node

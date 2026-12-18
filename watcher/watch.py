@@ -29,6 +29,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import patch_watch
+
 REPOS_FILE = os.environ.get("REPOS_FILE", "/config/repos.json")
 STATE_DIR = os.environ.get("STATE_DIR", "/state")
 API = "https://api.github.com"
@@ -998,6 +1000,10 @@ def main():
     log(f"security-watch started (GitHub: {login}, repos: {REPOS_FILE})")
     channels = [c for c, on in (("Slack", NOTIFY.slack), ("Telegram", NOTIFY.tg_token and NOTIFY.tg_chat)) if on]
     log(f"notifications: {', '.join(channels) or 'off'}" + (f" (events: {', '.join(sorted(NOTIFY.events))})" if channels else ""))
+
+    patch = patch_watch.from_env(load_repos, NOTIFY, token, log, STATE_DIR, args.dry_run, args.repo)
+    if patch:
+        patch.run_once() if args.once else patch.start()
 
     state = load_state()
     loop = env_int("LOOP_MINUTES", 15) * 60
