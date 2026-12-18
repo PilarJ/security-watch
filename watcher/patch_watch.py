@@ -29,7 +29,7 @@ import urllib.request
 
 INTERVAL = 900
 CYCLE_DEADLINE = 600          # stop sending requests after this many seconds in one cycle
-DEFAULT_BUDGET = 300          # requests per cycle (304 answers count too)
+DEFAULT_BUDGET = 600          # requests per cycle (304 answers count too)
 MAX_BYTES = 50 * 1024 * 1024
 MAX_LINE = 2000
 MAX_SPLITS = 20               # halvings per repository after a rejected batch (the request budget still caps a cycle)
