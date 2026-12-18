@@ -79,6 +79,18 @@ UNSUPPORTED_BOUNDS = (
 GOOD_ENDPOINTS = ["8", "8.1", "8.1.0", "v8.1.0", "8.1.0-rc1", "8.1.0-rc.1", "8.1.0+build5", "8.1.0+build.5",
                   "8.1.0-rc1+build5"]
 
+# attached and separated prerelease/post suffixes: (endpoint, is_prerelease); "5.0" sorts above a prerelease
+# and below a post release of the same number (same vkey the code compares with)
+PRERELEASE_FORMS = [("5.0a1", True), ("5.0b2", True), ("5.0rc1", True), ("5.0dev1", True), ("5.0.dev1", True),
+                    ("5.0.post1", False), ("5.0post1", False), ("5.0a1.dev2", True), ("5.0A1", True),
+                    ("5.0RC1", True), ("5.0.DEV1", True), ("5.0.Post1", False), ("v5.0a1", True),
+                    ("5.0-a1", True), ("5.0.a1", True), ("5.0_a1", True), ("5.0-rc1", True), ("5.0_rc1", True),
+                    ("5.0-rc.1", True), ("5.0-post1", False), ("5.0_post.1", False), ("5.0.0rc1", True),
+                    ("5.0a1+local1", True)]
+# malformed look-alikes that must stay unsupported
+BAD_PRERELEASE_ENDPOINTS = ["5.0a1.", "5.0a1..2", "5.0a1-", "5.0_", "5.0.", "5.0abc", "5.0a1 b2", "5.0a1!", "5.0xyz1",
+                            "5.0a\u0661", "5.0\u0430\u0031", "5.0a1+", "5.0a1*", "5.0.x", "5.0__a1"]
+
 
 class PhpSrcRangeTest(unittest.TestCase):
     def test_fixture_range_bounds_and_php_85(self):
@@ -108,6 +120,41 @@ class PhpSrcRangeTest(unittest.TestCase):
             with self.subTest(endpoint=endpoint):
                 in_range("8.1.5", f"{endpoint} - 99")
                 in_range("8.1.5", f">= {endpoint}")
+
+    def test_attached_prerelease_forms_in_every_position(self):
+        for endpoint, pre in PRERELEASE_FORMS:
+            above_low = ("5.0", "5.1") if pre else ("5.1",)   # installed versions at or above the endpoint
+            below_low = ("4.9",) if pre else ("4.9", "5.0")
+            with self.subTest(endpoint=endpoint):
+                for spec in (f"{endpoint} - 99", f">= {endpoint}", f">= {endpoint}, < 99", f"1.0 - 2.0 || {endpoint} - 99"):
+                    for version in above_low:
+                        self.assertTrue(in_range(version, spec), (spec, version))
+                    for version in below_low:
+                        self.assertFalse(in_range(version, spec), (spec, version))
+                for spec in (f"1 - {endpoint}", f"<= {endpoint}", f"< {endpoint}", f">= 1, < {endpoint}"):
+                    for version in below_low:
+                        self.assertTrue(in_range(version, spec), (spec, version))
+                    for version in above_low:
+                        self.assertFalse(in_range(version, spec), (spec, version))
+                self.assertTrue(in_range(endpoint, f"= {endpoint}"))
+
+    def test_django_attached_prerelease_bound(self):  # GHSA-frmv-pr5f-9mcr
+        self.assertTrue(in_range("5.1.13", ">= 5.0a1, < 5.1.14"))
+        self.assertFalse(in_range("5.1.14", ">= 5.0a1, < 5.1.14"))
+        self.assertFalse(in_range("4.2.9", ">= 5.0a1, < 5.1.14"))
+
+    def test_malformed_prerelease_look_alikes_raise(self):
+        for bad in BAD_PRERELEASE_ENDPOINTS:
+            for spec in (f"{bad} - 99", f"1 - {bad}", f">= {bad}", f"< {bad}", f">= 1, < {bad}"):
+                with self.subTest(spec=spec), self.assertRaises(ValueError):
+                    in_range("5.0", spec)
+
+    def test_long_suffix_is_checked_in_linear_time(self):
+        start = time.monotonic()
+        for spec in ("5.0" + "a1" * 5000 + "!", "5.0" + "-a" * 5000 + "-"):
+            with self.assertRaises(ValueError):
+                in_range("5.0", f">= {spec}")
+        self.assertLess(time.monotonic() - start, 2.0)
 
     def test_many_comparators_are_checked_in_linear_time(self):
         spec = ", ".join([">= 1.0"] * 2500 + ["<= 9.0"] * 2500)  # 5000 consistent comparators
@@ -187,6 +234,45 @@ class PhpSrcCycleTest(Base):
                 self.assertEqual(self.statuses(self.cycle()), [("php", "source_unavailable")])
                 self.assertTrue(any("unreadable version range" in line for line in self.logs), self.logs)
                 self.assertTrue(self.src.posts, "the incomplete cycle must still alert")
+
+    def assert_affected_and_complete(self, installed, spec, patched="99"):
+        self.logs.clear()
+        self.src.posts.clear()
+        tmp = tempfile.TemporaryDirectory()  # fresh state per case
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.repos[0]["assets"][0]["version"] = installed
+        self.publish(self.vuln(spec, patched))
+        self.assertEqual(self.statuses(self.cycle()), [("php", "fix_available")], spec)
+        self.assertFalse(any("unreadable" in line for line in self.logs), self.logs)
+
+    def test_attached_prerelease_bounds_are_reported_and_cycle_is_complete(self):
+        for endpoint, pre in PRERELEASE_FORMS:
+            installed = "5.0" if pre else "5.1"  # at/above the endpoint, so the lower bound matches
+            for spec in (f">= {endpoint}, < 99", f"{endpoint} - 99", f"1 - {endpoint} || {endpoint} - 99"):
+                with self.subTest(spec=spec):
+                    self.assert_affected_and_complete(installed, spec)
+            below = "4.9" if pre else "5.0"  # below the endpoint, so the upper bound matches
+            for spec in (f"1 - {endpoint}", f">= 1, < {endpoint}", f"< {endpoint}"):
+                with self.subTest(spec=spec):
+                    self.assert_affected_and_complete(below, spec)
+
+    def test_django_headline_case_is_affected_and_cycle_complete(self):  # GHSA-frmv-pr5f-9mcr
+        self.assert_affected_and_complete("5.1.13", ">= 5.0a1, < 5.1.14", "5.1.14")
+
+    def test_malformed_prerelease_look_alikes_mark_source_unavailable_and_alert(self):
+        for bad in BAD_PRERELEASE_ENDPOINTS:
+            for spec in (f">= {bad}, < 99", f"{bad} - 99", f"1 - {bad}"):
+                with self.subTest(spec=spec):
+                    self.logs.clear()
+                    self.src.posts.clear()
+                    tmp = tempfile.TemporaryDirectory()
+                    self.addCleanup(tmp.cleanup)
+                    self.dir = tmp.name
+                    self.publish(self.vuln(spec))
+                    self.assertEqual(self.statuses(self.cycle()), [("php", "source_unavailable")])
+                    self.assertTrue(any("unreadable version range" in line for line in self.logs), self.logs)
+                    self.assertTrue(self.src.posts, "the incomplete cycle must still alert")
 
     def test_comma_separated_fixture_is_still_or_with_inclusive_bounds(self):
         for version, affected in [("7.3.27", True), ("7.4.33", True), ("8.0.2", True), ("8.1.28", True),

@@ -1,7 +1,7 @@
 """Request budget per patch-check cycle: the code default and the docker-compose default are both 600.
 
 The compose check renders the file read-only (`docker compose config`, never `up`) in a temp directory
-with a dummy .env; it is skipped when docker is not available, the static text check still runs.
+with a dummy .env; it is skipped only when docker or compose is not installed (a rejected configuration fails), the static text check still runs.
 
 Run: python3 -m unittest -v tests.test_request_budget
 """
@@ -48,6 +48,8 @@ class ComposeDefaultTest(unittest.TestCase):
         docker = shutil.which("docker")
         if not docker:
             self.skipTest("docker not available")
+        if subprocess.run([docker, "compose", "version"], capture_output=True, timeout=60).returncode:
+            self.skipTest("docker compose not installed")  # only a missing tool skips; a bad config must fail
         with tempfile.TemporaryDirectory() as tmp:
             shutil.copy(COMPOSE, tmp)
             with open(os.path.join(tmp, ".env"), "w") as f:
@@ -56,8 +58,7 @@ class ComposeDefaultTest(unittest.TestCase):
                    **(shell_env or {})}
             done = subprocess.run([docker, "compose", "-f", os.path.join(tmp, "docker-compose.yml"), "config",
                                    "--format", "json"], env=env, capture_output=True, text=True, timeout=60)
-        if done.returncode:
-            self.skipTest("docker compose config unavailable: " + done.stderr.strip()[:200])
+        self.assertEqual(done.returncode, 0, "docker compose rejected the configuration: " + done.stderr.strip()[:200])
         import json
         return json.loads(done.stdout)["services"]["watcher"]["environment"][VAR]
 
