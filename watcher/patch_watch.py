@@ -231,17 +231,33 @@ def confirmed(version):
 
 
 # php/php-src writes closed intervals "7.4.15 - 7.4.33", joined by commas that mean OR (not AND)
-_INTERVAL = re.compile(r"\s*(v?\d[\w.+-]*)\s+-\s+(v?\d[\w.+-]*)\s*")
+# Supported endpoint grammar, ASCII only: v?digits(.digits)*, then an optional -/+ suffix of non-empty parts
+_VERSION = r"v?[0-9]+(?:\.[0-9]+)*(?:[-+][0-9A-Za-z]+(?:[-+.][0-9A-Za-z]+)*)?"
+_INTERVAL = re.compile(rf"\s*({_VERSION})\s+-\s+({_VERSION})\s*")
+_TERM = re.compile(rf"\s*(>=|<=|>|<|=)?\s*({_VERSION})\s*")
 
 
-def _contradicts(a, b):
-    """True when no version satisfies both terms (pairwise is enough: the solutions are intervals)."""
-    (op_a, x), (op_b, y) = a, b
-    if op_a == "=":
-        return not {">=": x >= y, "<=": x <= y, ">": x > y, "<": x < y, "=": x == y}[op_b]
-    if op_a in (">", ">=") and op_b in ("<", "<="):
-        return x > y or (x == y and not (op_a == ">=" and op_b == "<="))
-    return False
+def _consistent(terms):
+    """False when no version satisfies all terms. One pass: strongest lower and upper bound, equalities."""
+    lower = upper = None  # (bound, inclusive)
+    equal = set()
+    for op, x in terms:
+        if op == "=":
+            equal.add(x)
+        elif op in (">", ">=") and (lower is None or x > lower[0] or (x == lower[0] and op == ">")):
+            lower = (x, op == ">=")
+        elif op in ("<", "<=") and (upper is None or x < upper[0] or (x == upper[0] and op == "<")):
+            upper = (x, op == "<=")
+    if len(equal) > 1:
+        return False
+    if lower and upper and (lower[0] > upper[0] or (lower[0] == upper[0] and not (lower[1] and upper[1]))):
+        return False
+    for x in equal:
+        if lower and not (x > lower[0] or (x == lower[0] and lower[1])):
+            return False
+        if upper and not (x < upper[0] or (x == upper[0] and upper[1])):
+            return False
+    return True
 
 
 def in_range(version, spec, patched=None):
@@ -273,12 +289,12 @@ def in_range(version, spec, patched=None):
             continue
         terms = []
         for part in re.split(r",|\band\b", alternative):
-            m = re.fullmatch(r"\s*(>=|<=|>|<|=)?\s*(v?\d[\w.+-]*)\s*", part)
+            m = _TERM.fullmatch(part)
             if not m:
                 raise unreadable
             terms.append((m.group(1) or "=", vkey(m.group(2))))
         upper_only = len(terms) > 1 and all(op in ("<", "<=") for op, _ in terms)
-        if not upper_only and any(_contradicts(a, b) for a in terms for b in terms):
+        if not upper_only and not _consistent(terms):
             raise unreadable  # contradictory bounds (">= 3, < 2") can never match
         if upper_only:
             major = [bound[0] for _, bound in terms]

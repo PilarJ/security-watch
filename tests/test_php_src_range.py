@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -63,6 +64,21 @@ REVERSED_OR_CONTRADICTORY = ["2.0 - 1.0", "8.1.28 - 8.1.0", "1.0 - 2.0, 4.0 - 3.
                              "= 1.0, = 2.0", "= 3.0, < 2.0", "> 2.0 and < 1.0", ">= 1.0, < 3.0, > 4.0"]
 BROKEN_RANGES = UNREADABLE + AND_BETWEEN_INTERVALS + REVERSED_OR_CONTRADICTORY
 
+# endpoints outside the supported grammar (v?digits(.digits)*(-|+ alnum parts)?, ASCII digits only)
+BAD_ENDPOINTS = ["8.1.0+", "8.1.0-", "8.*", "8.x", "8.X", "*", "8.1.", "8..1", "8.1..0", "+", "-", "",
+                 "8.1.0++1", "8.1.0+-", "8.1 0", "8.1.0!", "8.1.0$", "(8.1.0)", "x8.1.0", "vv8.1.0",
+                 "\u0663.0", "8.\u0661", "8.1.0+\u0661", "\uff18.1.0", "8.1.0+build\u00e9"]
+# the same bad endpoint in every position the parser reads one
+UNSUPPORTED_BOUNDS = (
+    [f"{bad} - 9.0" for bad in BAD_ENDPOINTS] + [f"1.0 - {bad}" for bad in BAD_ENDPOINTS]
+    + [f"1.0 - 2.0, {bad} - 9.0" for bad in BAD_ENDPOINTS if bad]
+    + [f"{op} {bad}" for bad in BAD_ENDPOINTS for op in (">=", "<", "=")]
+    + [f">= 1.0, < {bad}" for bad in BAD_ENDPOINTS] + [f"1.0 - 2.0 || {bad}" for bad in BAD_ENDPOINTS]
+)
+# endpoints that stay readable: what the main branch accepted for real versions
+GOOD_ENDPOINTS = ["8", "8.1", "8.1.0", "v8.1.0", "8.1.0-rc1", "8.1.0-rc.1", "8.1.0+build5", "8.1.0+build.5",
+                  "8.1.0-rc1+build5"]
+
 
 class PhpSrcRangeTest(unittest.TestCase):
     def test_fixture_range_bounds_and_php_85(self):
@@ -80,6 +96,25 @@ class PhpSrcRangeTest(unittest.TestCase):
         for spec in BROKEN_RANGES:
             with self.subTest(spec=spec), self.assertRaises(ValueError):
                 in_range("1.5", spec)
+
+    def test_every_unsupported_bound_raises(self):
+        for spec in UNSUPPORTED_BOUNDS:
+            with self.subTest(spec=spec):
+                with self.assertRaises(ValueError):
+                    in_range("8.1.5", spec)
+
+    def test_supported_endpoints_are_still_read(self):
+        for endpoint in GOOD_ENDPOINTS:
+            with self.subTest(endpoint=endpoint):
+                in_range("8.1.5", f"{endpoint} - 99")
+                in_range("8.1.5", f">= {endpoint}")
+
+    def test_many_comparators_are_checked_in_linear_time(self):
+        spec = ", ".join([">= 1.0"] * 2500 + ["<= 9.0"] * 2500)  # 5000 consistent comparators
+        start = time.monotonic()
+        self.assertTrue(in_range("5.0", spec))
+        self.assertFalse(in_range("9.1", spec))
+        self.assertLess(time.monotonic() - start, 2.0)  # a pairwise check needs 25M comparisons (~10 s)
 
     def test_none_range_still_raises(self):
         with self.assertRaises(ValueError):
@@ -129,6 +164,19 @@ class PhpSrcCycleTest(Base):
 
     def test_every_broken_range_marks_source_unavailable_and_alerts(self):
         for spec in AND_BETWEEN_INTERVALS + REVERSED_OR_CONTRADICTORY:
+            with self.subTest(spec=spec):
+                self.logs.clear()
+                self.src.posts.clear()
+                tmp = tempfile.TemporaryDirectory()  # fresh state: alerts are deduplicated per state
+                self.addCleanup(tmp.cleanup)
+                self.dir = tmp.name
+                self.publish(self.vuln(spec))
+                self.assertEqual(self.statuses(self.cycle()), [("php", "source_unavailable")])
+                self.assertTrue(any("unreadable version range" in line for line in self.logs), self.logs)
+                self.assertTrue(self.src.posts, "the incomplete cycle must still alert")
+
+    def test_every_unsupported_bound_marks_source_unavailable_and_alerts(self):
+        for spec in UNSUPPORTED_BOUNDS:
             with self.subTest(spec=spec):
                 self.logs.clear()
                 self.src.posts.clear()
