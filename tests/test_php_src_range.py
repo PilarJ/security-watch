@@ -89,7 +89,7 @@ PRERELEASE_FORMS = [("5.0a1", True), ("5.0b2", True), ("5.0rc1", True), ("5.0dev
                     ("5.0a1+local1", True)]
 # malformed look-alikes that must stay unsupported
 BAD_PRERELEASE_ENDPOINTS = ["5.0a1.", "5.0a1..2", "5.0a1-", "5.0_", "5.0.", "5.0abc", "5.0a1 b2", "5.0a1!", "5.0xyz1",
-                            "5.0a\u0661", "5.0\u0430\u0031", "5.0a1+", "5.0a1*", "5.0.x", "5.0__a1"]
+                            "5.0a\u0661", "5.0po\u017ft1", "5.0\u212a1", "5.0\u0131", "5.0d\u0130v1", "5.0\u017fnapshot1", "5.0\u0430\u0031", "5.0a1+", "5.0a1*", "5.0.x", "5.0__a1"]
 
 
 class PhpSrcRangeTest(unittest.TestCase):

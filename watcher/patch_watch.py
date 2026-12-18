@@ -235,7 +235,7 @@ def confirmed(version):
 # either a -/+ suffix of non-empty parts or attached tags (a, b, rc, dev, post ... + number, any case, -/./_ optional)
 _TAG = r"(?:alpha|beta|preview|snapshot|patch|post|dev|pre|rc|pl|a|b|p)(?![A-Za-z])[0-9]*(?:[-_.][0-9]+)?"
 _VERSION = (r"v?[0-9]+(?:\.[0-9]+)*(?:[-+][0-9A-Za-z]+(?:[-+.][0-9A-Za-z]+)*"
-            rf"|(?i:(?:[-_.]?{_TAG})+)(?:\+[0-9A-Za-z]+(?:[-+.][0-9A-Za-z]+)*)?)?")
+            rf"|(?ai:(?:[-_.]?{_TAG})+)(?:\+[0-9A-Za-z]+(?:[-+.][0-9A-Za-z]+)*)?)?")
 _INTERVAL = re.compile(rf"\s*({_VERSION})\s+-\s+({_VERSION})\s*")
 _TERM = re.compile(rf"\s*(>=|<=|>|<|=)?\s*({_VERSION})\s*")
 
