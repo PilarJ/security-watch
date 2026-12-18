@@ -8,6 +8,7 @@ Run: python3 -m unittest -v tests.test_php_src_range
 import json
 import os
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,9 +29,9 @@ FIXTURE_BOUNDS = [
     ("7.3.26", False), ("7.3.27", True), ("7.3.33", True), ("7.3.34", False),
     ("7.4.14", False), ("7.4.15", True), ("7.4.33", True), ("7.4.34", False),
     ("8.0.1", False), ("8.0.2", True), ("8.0.30", True), ("8.0.31", False),
-    ("8.1.0", True), ("8.1.28", True), ("8.1.29", False),
-    ("8.2.0", True), ("8.2.19", True), ("8.2.20", False),
-    ("8.3.0", True), ("8.3.7", True), ("8.3.8", False),
+    ("8.0.99", False), ("8.1.0", True), ("8.1.28", True), ("8.1.29", False),
+    ("8.1.99", False), ("8.2.0", True), ("8.2.19", True), ("8.2.20", False),
+    ("8.2.99", False), ("8.3.0", True), ("8.3.7", True), ("8.3.8", False),
     ("8.5.13", False), ("8.5.14", False),  # above the highest range (8.3.7): not affected
 ]
 
@@ -53,6 +54,15 @@ OPERATORS = [
 UNREADABLE = ["", "   ", "all versions before the patch", "1.0 -", "- 2.0", "1.0 - ", "1.0 - 2.0 - 3.0",
               "1.0 - abc", ">= 1.0 - 2.0", "1.0 - 2.0, >= 3.0", "1.0 - 2.0 and < 3.0", ">= 1.0,", "1.0 -- 2.0"]
 
+# explicit "and" between intervals is not OR; reversed or contradictory bounds can never match
+AND_BETWEEN_INTERVALS = ["1.0 - 2.0 and 3.0 - 4.0", "1.0 - 2.0 AND 3.0 - 4.0", "1.0 - 2.0 And 3.0 - 4.0",
+                         "1.0 - 2.0, 3.0 - 4.0 and 5.0 - 6.0", "1.0 - 2.0   and   3.0 - 4.0",
+                         "1.0 - 2.0 and 3.0 - 4.0, 5.0 - 6.0", "1.0 - 2.0\tand\t3.0 - 4.0"]
+REVERSED_OR_CONTRADICTORY = ["2.0 - 1.0", "8.1.28 - 8.1.0", "1.0 - 2.0, 4.0 - 3.0", "2.0 - 1.0 || 1.0 - 2.0",
+                             ">= 3.0, < 2.0", ">= 2.0, < 2.0", "> 2.0, <= 2.0", "> 2.0, < 2.0", "<= 1.0, >= 2.0",
+                             "= 1.0, = 2.0", "= 3.0, < 2.0", "> 2.0 and < 1.0", ">= 1.0, < 3.0, > 4.0"]
+BROKEN_RANGES = UNREADABLE + AND_BETWEEN_INTERVALS + REVERSED_OR_CONTRADICTORY
+
 
 class PhpSrcRangeTest(unittest.TestCase):
     def test_fixture_range_bounds_and_php_85(self):
@@ -67,7 +77,7 @@ class PhpSrcRangeTest(unittest.TestCase):
                     self.assertEqual(in_range(version, spec), affected)
 
     def test_unreadable_ranges_still_raise(self):
-        for spec in UNREADABLE:
+        for spec in BROKEN_RANGES:
             with self.subTest(spec=spec), self.assertRaises(ValueError):
                 in_range("1.5", spec)
 
@@ -116,6 +126,28 @@ class PhpSrcCycleTest(Base):
         self.publish(self.vuln("8.1.0 - 8.1.28"), self.vuln("garbage"))
         self.assertEqual(self.statuses(self.cycle()), [("php", "source_unavailable")])
         self.assertTrue(self.src.posts)
+
+    def test_every_broken_range_marks_source_unavailable_and_alerts(self):
+        for spec in AND_BETWEEN_INTERVALS + REVERSED_OR_CONTRADICTORY:
+            with self.subTest(spec=spec):
+                self.logs.clear()
+                self.src.posts.clear()
+                tmp = tempfile.TemporaryDirectory()  # fresh state: alerts are deduplicated per state
+                self.addCleanup(tmp.cleanup)
+                self.dir = tmp.name
+                self.publish(self.vuln(spec))
+                self.assertEqual(self.statuses(self.cycle()), [("php", "source_unavailable")])
+                self.assertTrue(any("unreadable version range" in line for line in self.logs), self.logs)
+                self.assertTrue(self.src.posts, "the incomplete cycle must still alert")
+
+    def test_comma_separated_fixture_is_still_or_with_inclusive_bounds(self):
+        for version, affected in [("7.3.27", True), ("7.4.33", True), ("8.0.2", True), ("8.1.28", True),
+                                  ("8.2.19", True), ("8.3.7", True), ("8.5.13", False), ("8.5.14", False)]:
+            with self.subTest(version=version):
+                self.repos[0]["assets"][0]["version"] = version
+                self.src.repo_advisories = [ADVISORY]
+                want = "fix_available" if affected else "no_known_vulnerability"
+                self.assertEqual(self.statuses(self.cycle()), [("php", want)])
 
 
 if __name__ == "__main__":

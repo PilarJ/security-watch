@@ -234,6 +234,16 @@ def confirmed(version):
 _INTERVAL = re.compile(r"\s*(v?\d[\w.+-]*)\s+-\s+(v?\d[\w.+-]*)\s*")
 
 
+def _contradicts(a, b):
+    """True when no version satisfies both terms (pairwise is enough: the solutions are intervals)."""
+    (op_a, x), (op_b, y) = a, b
+    if op_a == "=":
+        return not {">=": x >= y, "<=": x <= y, ">": x > y, "<": x < y, "=": x == y}[op_b]
+    if op_a in (">", ">=") and op_b in ("<", "<="):
+        return x > y or (x == y and not (op_a == ">=" and op_b == "<="))
+    return False
+
+
 def in_range(version, spec, patched=None):
     """GitHub range syntax: ">= 1.0, < 1.2" (alternatives split by "||"). Raises ValueError if unreadable.
 
@@ -252,20 +262,25 @@ def in_range(version, spec, patched=None):
 
     hit = False
     for alternative in str(spec or "").split("||"):
-        parts = re.split(r",|\band\b", alternative)
-        intervals = [_INTERVAL.fullmatch(part) for part in parts]
+        # "A - B" intervals are joined by commas only; an "and" next to one is unreadable
+        intervals = [_INTERVAL.fullmatch(part) for part in alternative.split(",")]
         if any(intervals):
             if not all(intervals):
-                raise unreadable  # intervals mixed with operators: AND or OR is unknown
+                raise unreadable  # intervals mixed with operators or "and": AND or OR is unknown
+            if any(vkey(m.group(1)) > vkey(m.group(2)) for m in intervals):
+                raise unreadable  # reversed bounds can never match
             hit |= any(vkey(m.group(1)) <= v <= vkey(m.group(2)) for m in intervals)
             continue
         terms = []
-        for part in parts:
+        for part in re.split(r",|\band\b", alternative):
             m = re.fullmatch(r"\s*(>=|<=|>|<|=)?\s*(v?\d[\w.+-]*)\s*", part)
             if not m:
                 raise unreadable
             terms.append((m.group(1) or "=", vkey(m.group(2))))
-        if len(terms) > 1 and all(op in ("<", "<=") for op, _ in terms):
+        upper_only = len(terms) > 1 and all(op in ("<", "<=") for op, _ in terms)
+        if not upper_only and any(_contradicts(a, b) for a in terms for b in terms):
+            raise unreadable  # contradictory bounds (">= 3, < 2") can never match
+        if upper_only:
             major = [bound[0] for _, bound in terms]
             if len(set(major)) != len(major):
                 raise unreadable
