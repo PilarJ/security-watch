@@ -54,8 +54,7 @@ class ComposeDefaultTest(unittest.TestCase):
             shutil.copy(COMPOSE, tmp)
             with open(os.path.join(tmp, ".env"), "w") as f:
                 f.write("GITHUB_TOKEN=dummy\n" + dotenv)  # the file has `env_file: .env`, so it must exist
-            env = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", ""), "DOCKER_CONTEXT": "colima",
-                   **(shell_env or {})}
+            env = {"PATH": os.environ["PATH"], "HOME": os.environ.get("HOME", ""), **(shell_env or {})}
             done = subprocess.run([docker, "compose", "-f", os.path.join(tmp, "docker-compose.yml"), "config",
                                    "--format", "json"], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, "docker compose rejected the configuration: " + done.stderr.strip()[:200])
@@ -67,6 +66,30 @@ class ComposeDefaultTest(unittest.TestCase):
         self.assertEqual(self.render({VAR: "450"}), "450")                      # shell wins
         self.assertEqual(self.render(dotenv=f"{VAR}=300\n"), "300")             # .env wins
         self.assertEqual(self.render({VAR: ""}), "600")                         # empty -> default
+
+    def render_with_fake_docker(self, returncode, stdout="", stderr=""):
+        """Run render() against a stubbed docker; returns (value, environment of the `config` call)."""
+        envs = []
+
+        def run(cmd, **kwargs):
+            if cmd[1:] == ["compose", "version"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            envs.append(kwargs["env"])
+            return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+
+        with mock.patch.object(shutil, "which", return_value="docker"), mock.patch.object(subprocess, "run", run):
+            value = self.render()
+        return value, envs[0]
+
+    def test_render_does_not_force_a_docker_context(self):
+        out = '{"services": {"watcher": {"environment": {"%s": "600"}}}}' % VAR
+        value, env = self.render_with_fake_docker(0, stdout=out)
+        self.assertEqual(value, "600")
+        self.assertNotIn("DOCKER_CONTEXT", env)  # a machine without that context must still render
+
+    def test_rejected_configuration_fails(self):
+        with self.assertRaisesRegex(AssertionError, "rejected the configuration: bad file"):
+            self.render_with_fake_docker(1, stderr="bad file")
 
 
 if __name__ == "__main__":
