@@ -140,6 +140,7 @@ class Client:
             status, raw_headers, raw = self.fetch(method, url, headers, body, 30)
         except Exception as e:  # noqa: BLE001 - any transport error means "not known"
             raise Unavailable(f"{host}: {str(e)[:120]}") from None
+        received = self.clock()  # relative delays count from the answer, not from the request
         h = {k.lower(): v for k, v in raw_headers.items()}
         remaining, reset = h.get("x-ratelimit-remaining"), h.get("x-ratelimit-reset")
         exhausted = remaining == "0" and reset and reset.isdigit()
@@ -147,9 +148,9 @@ class Client:
             self._block(host, int(reset))
         if status in (403, 429, 503):
             if h.get("retry-after"):
-                self._block(host, retry_at(h["retry-after"], now))
+                self._block(host, retry_at(h["retry-after"], received))
             elif not exhausted and (status == 429 or b"rate limit" in raw.lower()):
-                self._block(host, now + INTERVAL)
+                self._block(host, received + INTERVAL)
         if status == 304 and cached:
             self.used_urls.add(url)
             return cached["data"], cached["next"]
@@ -462,7 +463,7 @@ def _requirements(text):
             if len(line) > MAX_LINE:  # the requirement itself is this long: hostile, never run patterns over it
                 out.append(("PyPI", url_name(line), None))
                 continue
-        if "://" in line:
+        if "://" in _cut_after_space(line, "--"):  # a URL in a per-requirement option is not the requirement
             out.append(("PyPI", url_name(line), None))
             continue
         line = _requirement_part(line).strip().rstrip("\\").strip()
@@ -614,7 +615,7 @@ def collapse(records):
 # ---------------------------------------------------------------- state
 
 # bump when a lockfile parser or a source reducer changes what it derives: the caches below are then rebuilt
-DERIVED_VERSION = 1
+DERIVED_VERSION = 2
 
 
 def new_state():
@@ -643,12 +644,15 @@ class PatchWatch:
         if self.dry_run:
             return
         try:
-            state, _ = self._load()
-            if self.clock() - state["alerted_at"] >= 86400 and self._enqueue(
-                    state, "errors", [[f"patch check failed ({kind}), nothing was checked; see the watcher log", None]]):
-                state["alerted_at"] = self.clock()
-            self._save(state)
-            self._deliver(state)
+            os.makedirs(self.dir, exist_ok=True)
+            with self._lock_file() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)  # wait: a running check must not have its state overwritten
+                state, _ = self._load()
+                text = f"patch check failed ({kind}), nothing was checked; see the watcher log"
+                if self.clock() - state["alerted_at"] >= 86400 and self._enqueue(state, "errors", [[text, None]]):
+                    state["alerted_at"] = self.clock()
+                self._save(state)
+                self._deliver(state)
         except Exception as e:  # noqa: BLE001
             self.log(f"patch-watch: could not report the failure ({type(e).__name__})")
 
@@ -668,7 +672,7 @@ class PatchWatch:
         if self.dry_run:
             return self._cycle()
         os.makedirs(self.dir, exist_ok=True)
-        with open(os.path.join(self.dir, "patch_watch.lock"), "a") as lock:
+        with self._lock_file() as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -677,6 +681,10 @@ class PatchWatch:
             return self._cycle()
 
     # ---- persistence
+
+    def _lock_file(self):
+        """Whoever writes the state holds an flock on this file."""
+        return open(os.path.join(self.dir, "patch_watch.lock"), "a")
 
     def _load(self):
         """(state, note about a corrupt file or None). Other read errors abort the cycle."""
@@ -784,7 +792,8 @@ class PatchWatch:
                 state["blobs"] = {s: v for s, v in state["blobs"].items() if s in shas}
         for t in targets.values():
             t.pop("_osv", None)
-        state["checked"] = state["checked"] or not hold
+        # an outage with nothing to announce has not produced the first summary yet: keep it pending
+        state["checked"] = state["checked"] or (not hold and bool(notify or not errors))
         self._save(state)
 
         self.log("patch-watch: " + ", ".join(f"{n} {s}" for s, n in counts.items())
