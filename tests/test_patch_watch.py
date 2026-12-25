@@ -332,11 +332,14 @@ class SafetyTest(Base):
     def test_no_llm_or_subprocess_and_github_is_read_only(self):
         self.src.publish(fixed="1.0.1")
         boom = AssertionError("subprocess (Claude, git, scanners) must not be reached")
-        with mock.patch("subprocess.run", side_effect=boom), mock.patch("subprocess.Popen", side_effect=boom), \
-                mock.patch.object(watch, "ai_pass", side_effect=boom), \
-                mock.patch.object(watch, "scan_repo", side_effect=boom):
+        with mock.patch("subprocess.run", side_effect=boom) as run, \
+                mock.patch("subprocess.Popen", side_effect=boom) as popen, \
+                mock.patch.object(watch, "ai_pass", side_effect=boom) as ai_pass, \
+                mock.patch.object(watch, "scan_repo", side_effect=boom) as scan_repo:
             self.cycle(dry_run=True)
             self.cycle()
+        for forbidden in (run, popen, ai_pass, scan_repo):
+            forbidden.assert_not_called()  # a broad except in the check could swallow the error
         for method, url, _ in self.src.calls:
             self.assertNotIn("anthropic", url)
             self.assertNotIn("dependabot", url)
@@ -348,11 +351,14 @@ class SafetyTest(Base):
         boom = AssertionError("daily scan reached")
         with mock.patch.object(watch, "load_repos", lambda: self.repos), \
                 mock.patch.object(watch, "STATE_DIR", self.dir), \
-                mock.patch.object(watch, "one_pass", side_effect=boom), \
-                mock.patch.object(watch, "ai_pass", side_effect=boom), \
+                mock.patch.object(watch, "one_pass", side_effect=boom) as one_pass, \
+                mock.patch.object(watch, "ai_pass", side_effect=boom) as ai_pass, \
                 mock.patch.object(patch_watch, "http_fetch", self.src), \
-                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", "SLACK_WEBHOOK_URL": "https://hooks.slack.test/x"}):
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", "SLACK_WEBHOOK_URL": "https://hooks.slack.test/x",
+                                             "PATCH_WATCH": "true"}):
             patch_watch.main(["--dry-run"])
+        one_pass.assert_not_called()
+        ai_pass.assert_not_called()
         self.assertTrue(self.src.calls)
         self.assertEqual(os.listdir(self.dir), [])
         self.assertEqual(self.src.posts, [])
@@ -361,9 +367,10 @@ class SafetyTest(Base):
         self.src.publish(fixed="1.0.1")
         self.cycle()
         self.src.posts.clear()
-        with mock.patch("patch_watch.os.replace", side_effect=AssertionError("state written")):
+        with mock.patch("patch_watch.os.replace", side_effect=AssertionError("state written")) as replace:
             self.cycle()
             self.cycle()
+        replace.assert_not_called()
         self.assertEqual(self.src.posts, [])
 
     def test_fixture_no_fix_then_fix_then_restart_is_one_notification(self):
@@ -645,7 +652,7 @@ class HookTest(Base):
                 mock.patch.object(watch.GitHub, "get", return_value={"login": "bot"}), \
                 mock.patch.object(patch_watch.PatchWatch, "run_cycle", cycle), \
                 mock.patch.object(watch, "STATE_DIR", self.dir), \
-                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok"}), \
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "tok", "PATCH_WATCH": "true"}), \
                 mock.patch.object(sys, "argv", ["watch.py"]):
             with self.assertRaises(KeyboardInterrupt):
                 watch.main()
