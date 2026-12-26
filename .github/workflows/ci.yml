@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s tests
+      - run: python3 -m unittest discover -v -s tests
       - name: QA fixtures (scheduling, state, notifications)
         run: python3 -m unittest -v tests.test_qa_fixtures
 
