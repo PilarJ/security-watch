@@ -36,8 +36,12 @@ module.exports = {
       groupName: 'non-major dependencies',
       groupSlug: 'non-major',
       automerge: false,
+    },
+    {
       // Supply-chain guard: a release must be 3 days old (time to get yanked) before Renovate
-      // even proposes it.
+      // even proposes it. Pins are deliberately not listed: Renovate does not check their release
+      // age, so a pin PR may contain a fresh release and relies on the review gate alone.
+      matchUpdateTypes: ['minor', 'patch', 'digest'],
       minimumReleaseAge: '3 days',
       internalChecksFilter: 'strict',
     },
