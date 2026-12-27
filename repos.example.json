@@ -5,7 +5,14 @@
       "renovate": true,
       "security_scan": true,
       "ai_fix": "auto",
-      "trivy_images": ["ghcr.io/your-user/web-app:latest"]
+      "trivy_images": ["ghcr.io/your-user/web-app:latest"],
+      "patch_watch": true,
+      "assets": [
+        { "name": "shop", "type": "app", "version": "1.2.3", "source": "github:your-org/shop" },
+        { "name": "widget", "type": "module", "version": "2.0.0", "ecosystem": "composer", "package": "your-org/widget" },
+        { "name": "web", "type": "image", "version": "1.27.0", "platform": "linux/arm64", "source": "github:your-org/web",
+          "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000" }
+      ]
     },
     {
       "repo": "your-org/api",
