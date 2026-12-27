@@ -115,7 +115,7 @@ Every 15 minutes, around the clock, the watcher compares confirmed versions with
 
 The last two are never counted as clean. An outage keeps the previous findings. Aliases (GHSA/CVE/OSV) are one finding.
 
-**Notifications** use the `new_findings` and `errors` events and `"notify": false`. The first check sends a single summary. A failed delivery is retried. A check that fails as a whole is reported too. At most one "incomplete" warning per day.
+**Notifications** use the `new_findings` and `errors` events and `"notify": false`. The first check sends a single summary; if a source fails and there is nothing to announce yet, the summary waits for the first findings. A failed delivery is retried. A check that fails as a whole is reported too. At most one "incomplete" warning per day.
 
 **State** is `state/patch_watch.json`, written atomically and only when something changed. A corrupt file is renamed to `patch_watch.json.corrupt-<time>` and reported. The parsed-lockfile, OSV and HTTP caches inside it carry a `derived` version; after an update that changes a parser or reducer they are dropped and rebuilt, targets, notified and outbox stay.
 

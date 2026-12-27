@@ -1,8 +1,10 @@
 """Review fixes of the patch check: long requirement lines, split budget per repository, derived caches.
 Run: python3 -m unittest discover -s tests"""
+import fcntl
 import json
 import os
 import sys
+import threading
 import time
 import unittest
 import urllib.parse
@@ -21,10 +23,11 @@ class LongLineTest(unittest.TestCase):
         return patch_watch.parse_lockfile("requirements.txt", text)
 
     def test_pinned_requirement_longer_than_the_limit_is_checked(self):
+        marker = 'os_name == "nt" or ' * 200  # outside the f-string: Python 3.11 allows no backslash in it
         lines = [
             f"alpha==1.2.3 {HASHES}",                               # many hash options
             f"beta==2.0.0  # {'note ' * 600}",                      # long trailing comment
-            f"gamma==3.1.4 ; {'os_name == \"nt\" or ' * 200}python_version >= \"3\"",  # long marker
+            f"gamma==3.1.4 ; {marker}python_version >= \"3\"",  # long marker
             f"delta[extra]==4.0.0 ; python_version >= '3' {HASHES}",
         ]
         for line in lines:
@@ -91,6 +94,90 @@ class LongLineTest(unittest.TestCase):
             except ValueError:
                 pass
             self.assertLess(time.monotonic() - started, 5.0, kind)
+
+
+class RequirementOptionTest(unittest.TestCase):
+    def test_url_in_an_option_does_not_make_the_requirement_a_url(self):
+        for option in ('--config-settings="index=https://x.test/s"', "\t--global-option=https://x.test/s"):
+            for line in (f"alpha==1.2.3 {option}", f"alpha==1.2.3 ; python_version >= '3' {option}"):
+                with self.subTest(line):
+                    self.assertEqual(patch_watch.parse_lockfile("requirements.txt", line + "\n"),
+                                     [("PyPI", "alpha", "1.2.3")])
+
+    def test_url_requirement_with_options_stays_a_url(self):
+        line = "https://x.test/a--b.tar.gz --config-settings=k=v"
+        ((_, name, version),) = patch_watch.parse_lockfile("requirements.txt", line + "\n")
+        self.assertEqual(version, None)
+        self.assertTrue(name.startswith("url-requirement-"), name)
+
+
+class RetryAfterTest(Base):
+    def test_relative_delay_starts_when_the_response_arrives(self):
+        for status, headers, delay in ((429, {"Retry-After": "60"}, 60), (503, {"Retry-After": "junk"}, 900),
+                                       (429, {}, 900)):
+            with self.subTest(headers):
+                self.setUp()
+
+                def fetch(method, url, sent, body, timeout):
+                    self.clock.t += 25  # a slow answer
+                    return status, headers, b"{}"
+
+                state = patch_watch.new_state()
+                client = patch_watch.Client(fetch, state, "tok", self.clock, 10, lambda: None)
+                with self.assertRaises(patch_watch.Unavailable):
+                    client.request("GET", patch_watch.GITHUB + "/x")
+                self.assertEqual(state["blocked"]["api.github.com"], self.clock.t + delay)
+
+
+class FailureReportTest(Base):
+    def test_failure_report_waits_for_a_concurrent_cycle_and_keeps_its_state(self):
+        path = os.path.join(self.dir, "patch_watch.json")
+        with open(os.path.join(self.dir, "patch_watch.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # another process is checking
+            report = threading.Thread(target=self.watcher()._report_failure, args=("RuntimeError",), daemon=True)
+            report.start()
+            report.join(0.5)
+            self.assertTrue(report.is_alive(), "the report did not wait for the running check")
+            self.assertFalse(os.path.exists(path))
+            state = patch_watch.new_state()
+            state["notified"] = {"k": ["X-1"]}
+            with open(path, "w") as f:
+                json.dump(state, f)
+        report.join(5)
+        self.assertFalse(report.is_alive())
+        self.assertEqual(self.state()["notified"], {"k": ["X-1"]})
+        self.assertEqual(len(self.src.posts), 1)
+
+
+class FirstSummaryTest(Base):
+    def summaries(self):
+        return [p for p in self.src.posts if "first check:" in p]
+
+    def test_outage_in_the_first_check_keeps_the_summary_pending(self):
+        self.src.publish(fixed="1.0.1")
+        self.src.down.update({"api.osv.dev", "/advisories"})
+        for _ in range(patch_watch.FIRST_HOLD_CYCLES + 2):  # also an outage longer than the hold
+            self.cycle()
+        self.assertEqual(self.summaries(), [])
+        self.src.down.clear()
+        self.cycle()
+        self.cycle()
+        self.assertEqual(len(self.summaries()), 1, self.src.posts)
+
+    def test_partial_outage_with_findings_sends_the_summary_once(self):
+        self.src.publish(fixed="1.0.1")
+        self.src.down.add("api.osv.dev")
+        self.cycle()
+        self.src.down.clear()
+        self.cycle()
+        self.assertEqual(len(self.summaries()), 1, self.src.posts)
+
+    def test_clean_first_check_needs_no_later_summary(self):
+        self.cycle()
+        self.src.publish(fixed="1.0.1")
+        self.cycle()
+        self.assertEqual(self.summaries(), [])
+        self.assertEqual(len(self.src.posts), 1)
 
 
 class MultiRepoFake(FakeSources):
