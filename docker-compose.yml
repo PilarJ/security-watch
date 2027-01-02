@@ -28,7 +28,10 @@ services:
 
   watcher:
     <<: *common
-    build: ./watcher
+    build:
+      context: ./watcher
+      args:
+        SENTRY_RELEASE: ${SENTRY_RELEASE:-}
     environment:
       PATCH_WATCH_REQUEST_BUDGET: ${PATCH_WATCH_REQUEST_BUDGET:-600}
     volumes:

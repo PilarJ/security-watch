@@ -40,8 +40,14 @@ fi
 ids() { $COMPOSE images -q 2>/dev/null | sort | tr '\n' ' '; }
 before_ids="$(ids)"
 $COMPOSE pull --quiet --ignore-buildable 2>/dev/null || $COMPOSE pull --quiet renovate
+# The full SHA of the checkout is baked into the image as the Sentry release.
+SENTRY_RELEASE="$(git rev-parse HEAD 2>/dev/null)"
+export SENTRY_RELEASE
 $COMPOSE build --pull --quiet watcher
-$COMPOSE up -d --remove-orphans
+if $COMPOSE up -d --remove-orphans; then
+  # testing instance only, once per release; never stops the deployment
+  $COMPOSE run --rm --no-deps watcher --sentry-test-deploy || echo "Sentry test event failed"
+fi
 after_ids="$(ids)"
 if [ "$before_ids" != "$after_ids" ]; then
   echo "images updated"

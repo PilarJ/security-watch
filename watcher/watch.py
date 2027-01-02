@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import error_reporting
 import patch_watch
 
 REPOS_FILE = os.environ.get("REPOS_FILE", "/config/repos.json")
@@ -189,6 +190,7 @@ class Notifier:
             # the URL is a secret (Slack webhook, Telegram bot token) and exception texts may quote it
             reason = e if isinstance(e, UrlRefused) else getattr(getattr(e, "reason", None), "strerror", None)
             log(f"  {channel} notification failed: {type(e).__name__} {getattr(e, 'code', '')} {reason or ''}".rstrip())
+            error_reporting.report(e)
 
 
 NOTIFY = Notifier()
@@ -196,6 +198,16 @@ NOTIFY = Notifier()
 
 class UrlRefused(ValueError):
     """Raised by the URL policy. The message never contains the URL."""
+
+
+class GitHubError(RuntimeError):
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
+
+class ScanFailed(Exception):
+    """One or more scanners did not produce a result."""
 
 
 def require_http_url(url):
@@ -276,7 +288,7 @@ class GitHub:
                     time.sleep(5 * (attempt + 1))
                     continue
                 detail = e.read().decode(errors="replace")[:500]
-                raise RuntimeError(f"GitHub {method} {path} -> {e.code}: {detail}") from None
+                raise GitHubError(f"GitHub {method} {path} -> {e.code}: {detail}", e.code) from None
 
     def get(self, path, ok404=False):
         return self.request("GET", path, ok404=ok404)[0]
@@ -746,6 +758,7 @@ def scan_repo(gh, cfg, token):
         all_findings = filter_excluded([f for _, (_, fs) in results.items() for f in fs], cfg["exclude_paths"])
         if failed:
             NOTIFY.send("errors", cfg, f"⚠️ {repo}: {', '.join(failed)} failed - see watcher logs")
+            error_reporting.report(ScanFailed(), fingerprint=["scan-failed", *failed])
         ensure_labels(gh, repo)
         sync_issues(gh, cfg, all_findings, ok_tools, sha)
         return bool(ok_tools)
@@ -779,6 +792,8 @@ Title: {title}
 def claude_env():
     env = dict(os.environ)
     env.pop("GITHUB_TOKEN", None)  # the AI does not need GitHub access
+    for k in [k for k in env if k.startswith("SENTRY_")]:
+        del env[k]  # code of the scanned repository must not report into our Sentry project
     for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
         if not env.get(k):
             env.pop(k, None)
@@ -846,6 +861,7 @@ def ai_fix_issue(gh, cfg, token, issue, dry_run):
                 cost = f" (cost ~${res['total_cost_usd']:.2f})"
         except (json.JSONDecodeError, RuntimeError) as e:
             log(f"  Claude Code failed: {str(e)[:300]} {p.stderr[-300:]}")
+            error_reporting.report(e)
             return  # technical failure - retried next time, issue is not labelled
 
         result_file = os.path.join(path, ".security-watch-result.md")
@@ -918,6 +934,7 @@ def ai_pass(gh, cfg, token, dry_run):
             ai_fix_issue(gh, cfg, token, issue, dry_run)
         except Exception as e:  # noqa: BLE001
             log(f"  AI fix #{issue['number']} failed: {e}")
+            error_reporting.report(e)
 
 
 def renovate_security_pass(gh, cfg, state, dry_run):
@@ -956,10 +973,12 @@ def one_pass(gh, token, args, state):
             renovate_security_pass(gh, cfg, state, args.dry_run)
         except Exception as e:  # noqa: BLE001
             log(f"ERROR {repo}: {e}")
+            error_reporting.report(e)
             NOTIFY.send("errors", cfg, f"⚠️ {repo}: watcher error", [(str(e)[:300], None)])
 
 
 def main():
+    error_reporting.init()
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true", help="single pass, then exit")
     ap.add_argument("--dry-run", action="store_true", help="don't write anything to GitHub")
@@ -969,8 +988,18 @@ def main():
     ap.add_argument("--test-notify", action="store_true", help="send a test notification and exit")
     ap.add_argument("--notify-event", help="send a one-off notification for this event (used by scripts)")
     ap.add_argument("--notify-text", default="", help="text of the one-off notification")
+    ap.add_argument("--sentry-test", action="store_true", help="send a test event to Sentry and exit")
+    ap.add_argument("--sentry-test-deploy", action="store_true",
+                    help="after a deployment: test event on testing, once per release (used by scripts)")
     args = ap.parse_args()
     NOTIFY.dry_run = args.dry_run
+
+    if args.sentry_test or args.sentry_test_deploy:
+        problem = (error_reporting.send_test() if args.sentry_test
+                   else error_reporting.send_test_after_deploy(STATE_DIR))
+        if problem:
+            sys.exit(f"Sentry test event not sent: {problem}")
+        return
 
     if args.notify_event:
         lines = [l for l in args.notify_text.splitlines() if l.strip()]

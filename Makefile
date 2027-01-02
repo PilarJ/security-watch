@@ -1,7 +1,11 @@
 # security-watch - common commands. Run `make` to list them.
 COMPOSE ?= docker compose
+# Full SHA of the checkout, baked into the watcher image as the Sentry release.
+SENTRY_RELEASE ?= $(shell git rev-parse HEAD 2>/dev/null)
+export SENTRY_RELEASE
+SENTRY_DEPLOY_TEST = $(COMPOSE) run --rm --no-deps watcher --sentry-test-deploy || echo "Sentry test event failed (deployment is fine)"
 .DEFAULT_GOAL := help
-.PHONY: help setup check up down restart logs status scan scan-now test-notify qa-fixtures renovate update self-update autoupdate autoupdate-off autostart
+.PHONY: help setup check up down restart logs status scan scan-now sentry-test test-notify qa-fixtures renovate update self-update autoupdate autoupdate-off autostart
 
 help: ## List available commands
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
@@ -21,6 +25,7 @@ check:
 
 up: check ## Build and start everything in the background
 	$(COMPOSE) up -d --build
+	@$(SENTRY_DEPLOY_TEST)
 	@$(COMPOSE) ps
 
 down: ## Stop and remove the containers
@@ -41,6 +46,9 @@ scan: check ## Scan all repos now WITHOUT writing to GitHub (dry run)
 scan-now: check ## Scan now for real (REPO=owner/name for a single repo)
 	$(COMPOSE) run --rm watcher --once --force-scan $(if $(REPO),--repo $(REPO))
 
+sentry-test: check ## Send a test event to Sentry
+	$(COMPOSE) run --rm --no-deps watcher --sentry-test
+
 test-notify: check ## Send a test Slack/Telegram notification
 	$(COMPOSE) run --rm watcher --test-notify
 
@@ -54,6 +62,7 @@ update: check ## Pull new images, rebuild and restart
 	git pull --ff-only || true
 	$(COMPOSE) pull
 	$(COMPOSE) up -d --build
+	@$(SENTRY_DEPLOY_TEST)
 
 autostart: ## Make sure Docker (and therefore security-watch) starts after a reboot
 	@case "$$(uname -s)" in \

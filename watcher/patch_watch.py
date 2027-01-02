@@ -27,6 +27,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import error_reporting
+
 INTERVAL = 900
 CYCLE_DEADLINE = 600          # stop sending requests after this many seconds in one cycle
 DEFAULT_BUDGET = 600          # requests per cycle (304 answers count too)
@@ -638,6 +640,7 @@ class PatchWatch:
             self.run_cycle()
         except Exception as e:  # noqa: BLE001 - must never take the watcher down
             self.log(f"patch-watch: cycle failed, previous state kept: {type(e).__name__}: {str(e)[:300]}")
+            error_reporting.report(e)
             self._report_failure(type(e).__name__)
 
     def _report_failure(self, kind):
@@ -655,6 +658,7 @@ class PatchWatch:
                 self._deliver(state)
         except Exception as e:  # noqa: BLE001
             self.log(f"patch-watch: could not report the failure ({type(e).__name__})")
+            error_reporting.report(e)
 
     def run_forever(self, stop):
         while not stop.is_set():
@@ -744,6 +748,7 @@ class PatchWatch:
             try:
                 self._collect(client, state, cfg, targets, complete_repos, errors)
             except Exception as e:  # noqa: BLE001 - one repository must not stop the others
+                error_reporting.report(e)
                 repo, reason = cfg["repo"], f"cannot check ({type(e).__name__})"
                 errors.append(f"{repo}: {reason}")
                 for t in targets.values():
@@ -1142,6 +1147,7 @@ class PatchWatch:
             except Exception as e:  # noqa: BLE001 - retried next cycle
                 # never log the URL or the exception text: both can carry the webhook secret
                 self.log(f"patch-watch: {channel} notification failed ({type(e).__name__}), will retry")
+                error_reporting.report(e)
                 continue
             state["outbox"][channel] = []
             self._save(state)
@@ -1161,6 +1167,7 @@ def from_env(load_repos, notifier, token, log, state_dir, dry_run=False, only_re
 
 
 def main(argv=None):
+    error_reporting.init()
     ap = argparse.ArgumentParser(description="one patch-availability check")
     ap.add_argument("--dry-run", action="store_true", help="write and send nothing")
     ap.add_argument("--repo", help="only this repository (owner/name)")

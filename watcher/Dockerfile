@@ -19,10 +19,19 @@ RUN apt-get update \
 RUN pip3 install --no-cache-dir --break-system-packages semgrep==1.182.1
 RUN npm install -g @anthropic-ai/claude-code@2.1.308 && npm cache clean --force
 
+# Error reporting (Sentry), kept in its own directory so it cannot clash with the tools above.
+COPY requirements.txt /tmp/requirements.txt
+RUN pip3 install --no-cache-dir --break-system-packages --require-hashes --target /app/lib -r /tmp/requirements.txt \
+ && rm /tmp/requirements.txt
+
 COPY --from=osv /osv-scanner /usr/local/bin/osv-scanner
 COPY --from=composer /usr/bin/composer /usr/local/bin/composer
 COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
-COPY watch.py patch_watch.py /app/
+COPY watch.py patch_watch.py error_reporting.py /app/
+
+# Full git SHA of the code in this image, passed by `make up` and the self-update.
+ARG SENTRY_RELEASE=""
+ENV SENTRY_RELEASE=$SENTRY_RELEASE
 
 USER node
 WORKDIR /home/node
