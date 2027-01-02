@@ -1,4 +1,5 @@
 """Error reporting to Sentry: the real SDK against a local stand-in, one process per scenario."""
+import ast
 import gzip
 import http.server
 import importlib.util
@@ -27,6 +28,7 @@ class FakeSentry(http.server.ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
         self.bodies = []
+        self.status = 200
 
     @property
     def dsn(self):
@@ -43,7 +45,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             import brotli
             body = brotli.decompress(body)
         self.server.bodies.append(body.decode())
-        self.send_response(200)
+        self.send_response(self.server.status)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -151,14 +153,46 @@ class ErrorReportingTest(unittest.TestCase):
                     raise RuntimeError(LEAKY)
                 except RuntimeError as e:
                     error_reporting.report(e)
-            sentry_sdk.capture_message(LEAKY)
-            sentry_sdk.capture_message('ORCA-SENTRY-TEST testing ' + LEAKY, level='info')
+            sentry_sdk.capture_message(LEAKY, level='error')
+            sentry_sdk.capture_message('ORCA-SENTRY-TEST testing ' + LEAKY, level='error')
         """, SENTRY_ENVIRONMENT="testing")
         self.assert_tagged(2)  # both messages become "[removed]", so the second one is a repeat
         self.assert_clean()
         self.assertNotIn("10.1.2.3", self.sent())
         self.assertNotIn(socket.gethostname(), self.sent())
         self.assertNotIn(str(ROOT), self.sent())
+
+    def test_non_error_events_are_dropped(self):
+        p = self.python(f"""
+            import sentry_sdk
+            test = 'ORCA-SENTRY-TEST testing {RELEASE}'
+            sentry_sdk.capture_message('hello')
+            for level in ('debug', 'info', 'warning'):
+                sentry_sdk.capture_message('hello ' + level, level=level)
+                with sentry_sdk.new_scope() as scope:
+                    scope.set_level(level)
+                    sentry_sdk.capture_exception(ValueError(level))
+            sentry_sdk.capture_message('ORCA-SENTRY-TEST testing other', level='info')
+            sentry_sdk.capture_message(test + ' ', level='info')
+            sentry_sdk.capture_message(test, level='warning')
+        """)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.sentry.bodies, [])
+
+    def test_scan_failure_arrives_with_a_stack_trace(self):
+        p = self.python("""
+            import watch
+            watch.clone = lambda *a, **k: ('0' * 40, 'main')
+            watch.scan_osv = lambda *a: (False, [])
+            watch.scan_semgrep = lambda *a: (True, [])
+            watch.ensure_labels = watch.sync_issues = lambda *a: None
+            watch.scan_repo(None, dict(watch.DEFAULTS, repo='o/r', trivy_fs=False), 't')
+        """)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assert_tagged()
+        self.assertIn('"type":"ScanFailed"', self.sent())
+        self.assertIn('"function":"scan_repo"', self.sent())
+        self.assertIn('"fingerprint":["scan-failed","osv"]', self.sent())
 
     def test_failing_filter_drops_the_event(self):
         p = self.python("""
@@ -225,6 +259,37 @@ class ErrorReportingTest(unittest.TestCase):
         self.assertNotIn('"exception"', self.sent())
         self.assertNotIn('"threads"', self.sent())
 
+    def assert_test_event_fails(self, **env):
+        for flag in ("--sentry-test", "--sentry-test-deploy"):
+            started = time.monotonic()
+            p = self.watch(flag, SENTRY_RELEASE=f"{RELEASE}{flag}.{time.monotonic_ns()}", **env)  # the marker allows one try per release
+            self.assertEqual(p.returncode, 1, (flag, env, p.stderr))
+            self.assertIn("Sentry test event not sent", p.stderr)
+            self.assertLess(time.monotonic() - started, 20)
+
+    def test_command_fails_when_sentry_rejects_the_event(self):
+        for status in (401, 429, 500):
+            self.sentry.status = status
+            self.assert_test_event_fails()
+
+    def test_command_fails_when_sentry_is_unreachable(self):
+        silent = socket.socket()  # accepts connections and never answers
+        self.addCleanup(silent.close)
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        for port in (silent.getsockname()[1], 1):
+            self.assert_test_event_fails(SENTRY_DSN=f"http://public@127.0.0.1:{port}/1")
+
+    def test_command_fails_when_the_filter_drops_the_event(self):
+        p = self.python("""
+            def broken(*a):
+                raise RuntimeError('filter')
+            error_reporting._clean = broken
+            print(error_reporting.send_test())
+        """)
+        self.assertIn("dropped", p.stdout, p.stderr)
+        self.assertEqual(self.sentry.bodies, [])
+
     def test_command_refuses_an_unknown_environment_or_release(self):
         for env in ({"SENTRY_ENVIRONMENT": "staging"}, {"SENTRY_RELEASE": ""},
                     {"SENTRY_RELEASE": "a b"}, {"SENTRY_DSN": ""}):
@@ -275,6 +340,43 @@ class DeploymentScriptTest(unittest.TestCase):
             up = calls.index(f"{sha} up -d --remove-orphans")
             self.assertGreater(calls.index(f"{sha} run --rm --no-deps watcher --sentry-test-deploy"), up)
             self.assertIn("Sentry test event failed", (root / "state" / "self-update.log").read_text())
+
+    def test_make_update_releases_the_commit_it_pulled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin, checkout = Path(tmp, "origin"), Path(tmp, "checkout")
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("SENTRY_", "GIT_", "MAKE"))}
+
+            def git(cwd, *args):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", str(cwd),
+                                       *args], check=True, capture_output=True, text=True, env=env).stdout.strip()
+
+            origin.mkdir()
+            git(origin, "init", "-q")
+            (origin / "Makefile").write_text((ROOT / "Makefile").read_text())
+            git(origin, "add", "Makefile")
+            git(origin, "commit", "-q", "-m", "a")
+            git(tmp, "clone", "-q", str(origin), str(checkout))
+            git(origin, "commit", "-q", "--allow-empty", "-m", "b")
+            new = git(origin, "rev-parse", "HEAD")
+            (checkout / ".env").write_text("GITHUB_TOKEN=x\n")
+            (checkout / "repos.json").write_text("{}")
+            stub = checkout / "compose"
+            stub.write_text('#!/bin/sh\necho "$SENTRY_RELEASE $*" >> calls.log\n')
+            stub.chmod(0o755)
+            p = subprocess.run(["make", "update", "COMPOSE=./compose"], cwd=checkout, env=env,
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            calls = (checkout / "calls.log").read_text().splitlines()
+            self.assertIn(f"{new} up -d --build", calls)
+            self.assertIn(f"{new} run --rm --no-deps watcher --sentry-test-deploy", calls)
+
+    def test_reported_exceptions_are_never_built_in_place(self):
+        """An exception that was never raised has no stack trace."""
+        for path in WATCHER.glob("*.py"):
+            for node in ast.walk(ast.parse(path.read_text())):
+                if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "report" \
+                        and getattr(node.func.value, "id", None) == "error_reporting":
+                    self.assertIsInstance(node.args[0], ast.Name, f"{path.name}:{node.lineno}")
 
     def test_release_is_baked_into_the_image_by_compose_and_make(self):
         self.assertIn("SENTRY_RELEASE: ${SENTRY_RELEASE:-}", (ROOT / "docker-compose.yml").read_text())

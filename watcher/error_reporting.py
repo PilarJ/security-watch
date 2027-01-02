@@ -6,6 +6,7 @@ short list of technical fields, exception messages are never sent: they can quot
 answers, command output, webhook URLs), and names or addresses cannot be filtered reliably.
 Nothing here may raise into the application.
 """
+import collections
 import os
 import re
 import sys
@@ -79,7 +80,10 @@ def _test_message():
 
 
 def _clean(event, hint):
-    """A new event holding only technical fields. Returns None to drop it."""
+    """A new event holding only technical fields. Returns None to drop it.
+
+    Only errors leave, plus the test event: an info message with exactly the expected text.
+    """
     error = (hint.get("exc_info") or (None, None, None))[1]
     if error is not None and is_expected(error):
         return None
@@ -91,9 +95,12 @@ def _clean(event, hint):
         if status is not None:
             values[-1]["value"] = f"HTTP {status}"
         out["exception"] = {"values": values}
-    else:
-        message = event.get("message")
-        out["message"] = message if message and message == _test_message() else REMOVED
+    message = event.get("message")
+    is_test = not values and event.get("level") == "info" and bool(message) and message == _test_message()
+    if not is_test and event.get("level") not in ("error", "fatal"):
+        return None
+    if not values:
+        out["message"] = message if is_test else REMOVED
     return out
 
 
@@ -139,6 +146,15 @@ def init():
 
         class ShortTimeoutTransport(HttpTransport):
             TIMEOUT = FLUSH_TIMEOUT
+
+            def __init__(self, options):
+                super().__init__(options)
+                self.delivered = collections.deque(maxlen=100)  # ids of events Sentry accepted
+
+            def _handle_response(self, response, envelope):  # flush() does not say whether anything arrived
+                super()._handle_response(response, envelope)
+                if 200 <= response.status < 300 and envelope is not None:
+                    self.delivered.append(envelope.headers.get("event_id"))
 
         sentry_sdk.init(
             dsn=dsn,
@@ -186,15 +202,19 @@ def report(error, fingerprint=None):
 
 
 def send_test():
-    """Send the test event and wait for it. Returns None on success, else why nothing was sent."""
+    """Send the test event and wait for it. Returns None once Sentry accepted it, else why it did not."""
     text = _test_message()
     if text is None:
         return "SENTRY_ENVIRONMENT must be testing or production and SENTRY_RELEASE a release name without spaces"
     if not init():
         return "reporting is off (SENTRY_DSN is empty or the SDK cannot start)"
     try:
-        _sdk.capture_message(text, level="info")
+        event_id = _sdk.capture_message(text, level="info")
+        if event_id is None:
+            return "the event was dropped before sending"
         _sdk.flush(timeout=FLUSH_TIMEOUT)
+        if event_id not in _sdk.get_client().transport.delivered:
+            return "Sentry did not confirm it (unreachable, rejected, rate limited or timed out)"
     except Exception as e:  # noqa: BLE001
         return f"could not send ({type(e).__name__})"
     return None

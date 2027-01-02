@@ -61,8 +61,9 @@ renovate: check ## Run Renovate once right now
 update: check ## Pull new images, rebuild and restart
 	git pull --ff-only || true
 	$(COMPOSE) pull
-	$(COMPOSE) up -d --build
-	@$(SENTRY_DEPLOY_TEST)
+	# The pull moves HEAD, so the release exported when make started is stale.
+	SENTRY_RELEASE=$$(git rev-parse HEAD 2>/dev/null) $(COMPOSE) up -d --build
+	@SENTRY_RELEASE=$$(git rev-parse HEAD 2>/dev/null) $(SENTRY_DEPLOY_TEST)
 
 autostart: ## Make sure Docker (and therefore security-watch) starts after a reboot
 	@case "$$(uname -s)" in \

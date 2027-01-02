@@ -758,7 +758,10 @@ def scan_repo(gh, cfg, token):
         all_findings = filter_excluded([f for _, (_, fs) in results.items() for f in fs], cfg["exclude_paths"])
         if failed:
             NOTIFY.send("errors", cfg, f"⚠️ {repo}: {', '.join(failed)} failed - see watcher logs")
-            error_reporting.report(ScanFailed(), fingerprint=["scan-failed", *failed])
+            try:
+                raise ScanFailed()  # an exception that was never raised has no stack trace
+            except ScanFailed as e:
+                error_reporting.report(e, fingerprint=["scan-failed", *failed])
         ensure_labels(gh, repo)
         sync_issues(gh, cfg, all_findings, ok_tools, sha)
         return bool(ok_tools)

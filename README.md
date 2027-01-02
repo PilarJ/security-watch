@@ -236,11 +236,11 @@ The tool versions pinned in the watcher (semgrep, osv-scanner, Claude Code, base
 
 ## Error reporting (Sentry)
 
-Optional. With `SENTRY_DSN` set, unhandled errors of the watcher and the caught ones it logs as failures are sent to Sentry. Only technical data leaves: exception type, HTTP status and the stack (file, function, line). Exception messages, local variables, requests, user data and logs are never sent, and there is no tracing or profiling. 403/404 and aborted connections are ignored, and a repeating error is sent at most once per hour. An unreachable Sentry does not affect the watcher.
+Optional. With `SENTRY_DSN` set, unhandled errors of the watcher and the caught ones it logs as failures are sent to Sentry. Only technical data leaves: exception type, HTTP status and the stack (file, function, line). Exception messages, local variables, requests, user data and logs are never sent, and there is no tracing or profiling. Only errors are sent (and the test message below); 403/404 and aborted connections are ignored, and a repeating error is sent at most once per hour. An unreachable Sentry does not affect the watcher.
 
 `SENTRY_RELEASE` is baked into the image by `make up`, `make update` and the self-update. If you deploy another way, set it to `git rev-parse HEAD`.
 
-`make sentry-test` sends the message `ORCA-SENTRY-TEST <environment> <release>`. On an instance with `SENTRY_ENVIRONMENT=testing` a deployment (`make up`, `make update`, self-update) sends it once per release; a failure is only reported, the deployment goes on.
+`make sentry-test` sends the message `ORCA-SENTRY-TEST <environment> <release>`. On an instance with `SENTRY_ENVIRONMENT=testing` a deployment (`make up`, `make update`, self-update) sends it once per release; a failure (including Sentry not accepting the event) is only reported, the deployment goes on.
 
 ## Security notes
 
